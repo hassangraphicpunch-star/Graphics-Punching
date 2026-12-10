@@ -4,7 +4,6 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import cors from 'cors';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import nodemailer from 'nodemailer';
 
@@ -174,7 +173,10 @@ export function resetInMemoryStateForTests() {
   inMemoryChatConversations = [];
   sentChatEmailMessageIds.clear();
   revokedSessionIds.clear();
+  usedResetTokenIds.clear();
   loginAttemptTracker.clear();
+  resetAttemptTracker.clear();
+  pendingBackgroundTasks.clear();
 }
 
 async function supabaseRequest(
@@ -861,11 +863,62 @@ async function updateConversationStatus(id: string, status: 'open' | 'in_progres
 // REAL EMAIL DISPATCH ENGINE (NODEMAILER / SMTP / GMAIL)
 // ============================================================
 
+const pendingBackgroundTasks = new Set<Promise<void>>();
+
+function runBackgroundTask(task: Promise<void>): void {
+  const tracked = task
+    .catch((err) => {
+      console.error('[BACKGROUND TASK ERROR]', err?.message || err);
+    })
+    .finally(() => {
+      pendingBackgroundTasks.delete(tracked);
+    });
+  pendingBackgroundTasks.add(tracked);
+
+  try {
+    const reqCtx = (globalThis as any)[Symbol.for('@vercel/request-context')]?.get?.();
+    if (typeof reqCtx?.waitUntil === 'function') {
+      reqCtx.waitUntil(tracked);
+    }
+  } catch {
+    // Ignore when Vercel request context symbol is absent
+  }
+}
+
+export async function flushBackgroundTasksForTests(): Promise<void> {
+  while (pendingBackgroundTasks.size > 0) {
+    await Promise.allSettled(Array.from(pendingBackgroundTasks));
+  }
+}
+
+function getDefaultEmailFrom(): string {
+  return (
+    process.env.EMAIL_FROM ||
+    process.env.SMTP_USER ||
+    process.env.GMAIL_USER ||
+    'graphicspunching264@gmail.com'
+  ).trim();
+}
+
+function getDefaultEmailTo(published?: any): string {
+  const envTo = (process.env.EMAIL_TO || '').trim();
+  const settingsEmail = (
+    published?.settings?.chatbot?.adminNotificationEmail ||
+    published?.settings?.emailSettings?.notificationEmail ||
+    ''
+  )
+    .split(/[,;]+/)
+    .map((e: string) => e.trim())
+    .filter((e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) && !e.toLowerCase().includes('hassangraphicpunch'))
+    .join(', ');
+  return envTo || settingsEmail || 'graphicspunching264@gmail.com';
+}
+
 function getMailTransporter() {
-  const host = process.env.SMTP_HOST;
+  const host = (process.env.SMTP_HOST || '').trim();
   const port = Number(process.env.SMTP_PORT) || 587;
-  const user = process.env.SMTP_USER || process.env.GMAIL_USER;
-  const pass = process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD;
+  const user = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').trim();
 
   if (user && pass) {
     if (host) {
@@ -874,14 +927,33 @@ function getMailTransporter() {
         port,
         secure: port === 465,
         auth: { user, pass },
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 10000,
       });
     }
     return nodemailer.createTransport({
       service: 'gmail',
       auth: { user, pass },
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
     });
   }
   return null;
+}
+
+function isPermanentMailError(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  const responseCode = Number(err?.responseCode || 0);
+  const message = String(err?.message || '').toLowerCase();
+  if (code === 'EAUTH' || responseCode === 535 || responseCode === 534 || responseCode === 550) {
+    return true;
+  }
+  if (message.includes('invalid login') || message.includes('username and password not accepted') || message.includes('badcredentials')) {
+    return true;
+  }
+  return false;
 }
 
 export function normalizeEmailAttachment(att: any) {
@@ -928,44 +1000,61 @@ async function dispatchRealEmail(options: {
   attachments?: any[];
   cc?: string;
   bcc?: string;
-}): Promise<{ sent: boolean; messageId?: string; error?: string; notConfigured?: boolean }> {
+}): Promise<{ sent: boolean; messageId?: string; error?: string; notConfigured?: boolean; attempts?: number }> {
   const transporter = customMailTransporterForTests || getMailTransporter();
   if (!transporter) {
     return {
       sent: false,
       notConfigured: true,
+      attempts: 0,
       error: 'SMTP credentials not configured. Set SMTP_USER and SMTP_PASS or GMAIL_APP_PASSWORD to send live emails.',
     };
   }
 
-  try {
-    const fromAddress = options.from || process.env.SMTP_USER || process.env.GMAIL_USER || 'graphicspunching264@gmail.com';
-    const info = await transporter.sendMail({
-      from: fromAddress,
-      to: options.to,
-      replyTo: options.replyTo || fromAddress,
-      subject: options.subject,
-      text: options.body,
-      html: options.html,
-      cc: options.cc,
-      bcc: options.bcc,
-      attachments: Array.isArray(options.attachments)
-        ? options.attachments.map(normalizeEmailAttachment)
-        : undefined,
-    });
+  const fromAddress = (options.from || getDefaultEmailFrom()).trim();
+  const mailPayload = {
+    from: fromAddress,
+    to: options.to,
+    replyTo: options.replyTo || fromAddress,
+    subject: options.subject,
+    text: options.body,
+    html: options.html,
+    cc: options.cc,
+    bcc: options.bcc,
+    attachments: Array.isArray(options.attachments)
+      ? options.attachments.map(normalizeEmailAttachment)
+      : undefined,
+  };
 
-    console.log(`[REAL MAIL DELIVERED] messageId=${info.messageId} to=${options.to}`);
-    return {
-      sent: true,
-      messageId: info.messageId,
-    };
-  } catch (err: any) {
-    console.error('[REAL MAIL FAILED]', err);
-    return {
-      sent: false,
-      error: err?.message || 'Failed to dispatch email via mail transport',
-    };
+  const maxAttempts = 3;
+  let lastError: any = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const info = await transporter.sendMail(mailPayload);
+      console.log(`[REAL MAIL DELIVERED] attempt=${attempt} messageId=${info.messageId} to=${options.to}`);
+      return {
+        sent: true,
+        messageId: info.messageId,
+        attempts: attempt,
+      };
+    } catch (err: any) {
+      lastError = err;
+      const permanent = isPermanentMailError(err);
+      console.error(`[REAL MAIL FAILED] attempt=${attempt}/${maxAttempts} permanent=${permanent}`, err?.message || err);
+      if (permanent || attempt === maxAttempts) {
+        break;
+      }
+      const backoffMs = process.env.NODE_ENV === 'test' ? 20 * attempt : 250 * attempt;
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
   }
+
+  return {
+    sent: false,
+    attempts: maxAttempts,
+    error: lastError?.message || 'Failed to dispatch email via mail transport',
+  };
 }
 
 // Authoritative Dispatched Email Logger
@@ -1099,7 +1188,7 @@ async function syncConversationToLead(conversation: any) {
 let aiClient: GoogleGenAI | null = null;
 let aiClientKeyUsed = '';
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
   if (!apiKey) return null;
   if (!aiClient || aiClientKeyUsed !== apiKey) {
     aiClientKeyUsed = apiKey;
@@ -1135,9 +1224,22 @@ function getActiveGeminiClient(): { models: { generateContent: (args: any) => Pr
 
 const ADMIN_SESSION_COOKIE = 'gp_admin_session';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const PASSWORD_RESET_TTL_MS = 15 * 60 * 1000;
 const revokedSessionIds = new Set<string>();
+const usedResetTokenIds = new Set<string>();
 const loginAttemptTracker = new Map<string, number[]>();
+const resetAttemptTracker = new Map<string, number[]>();
 let ephemeralSigningKey: string | null = null;
+
+function extractClientIp(req: express.Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  const firstIp = Array.isArray(xff)
+    ? xff[0]
+    : typeof xff === 'string'
+    ? xff.split(',')[0]
+    : '';
+  return (firstIp || req.socket.remoteAddress || 'unknown').trim();
+}
 
 function getSessionSigningSecret(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
@@ -1166,6 +1268,17 @@ function hashPasswordScrypt(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
+function safeTimingEqualHex(actualHex: string, expectedHex: string): boolean {
+  try {
+    const a = Buffer.from(actualHex.toLowerCase(), 'hex');
+    const b = Buffer.from(expectedHex.toLowerCase(), 'hex');
+    if (a.length === 0 || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
 function verifyPasswordScrypt(password: string, storedHash: string): boolean {
   if (!storedHash || !storedHash.startsWith('scrypt$')) return false;
   const parts = storedHash.split('$');
@@ -1174,11 +1287,96 @@ function verifyPasswordScrypt(password: string, storedHash: string): boolean {
   try {
     const expected = Buffer.from(hexDigest, 'hex');
     const actual = crypto.scryptSync(password, salt, 64);
-    if (expected.length !== actual.length) return false;
+    if (expected.length === 0 || expected.length !== actual.length) return false;
     return crypto.timingSafeEqual(expected, actual);
   } catch {
     return false;
   }
+}
+
+function verifyAdminPasswordHash(
+  password: string,
+  storedHash: string
+): { valid: boolean; needsUpgrade: boolean } {
+  const normalized = String(storedHash || '').trim();
+  if (!normalized || !password) return { valid: false, needsUpgrade: false };
+
+  // 1. Canonical scrypt format: scrypt$<salt>$<64-byte hex>
+  if (normalized.startsWith('scrypt$')) {
+    return { valid: verifyPasswordScrypt(password, normalized), needsUpgrade: false };
+  }
+
+  // 2. PBKDF2 legacy format: pbkdf2$<iterations>$<salt>$<hex>
+  if (normalized.startsWith('pbkdf2$')) {
+    const parts = normalized.split('$');
+    if (parts.length === 4) {
+      const iterations = Math.max(1000, Math.min(500000, Number(parts[1]) || 100000));
+      const salt = parts[2];
+      const expectedHex = parts[3];
+      try {
+        const keylen = Buffer.from(expectedHex, 'hex').length || 32;
+        const actualHex = crypto.pbkdf2Sync(password, salt, iterations, keylen, 'sha256').toString('hex');
+        if (safeTimingEqualHex(actualHex, expectedHex)) {
+          return { valid: true, needsUpgrade: true };
+        }
+      } catch {}
+    }
+    return { valid: false, needsUpgrade: false };
+  }
+
+  // 3. Salted SHA-256 / SHA-512 formats: sha256$salt$hex, sha256:salt:hex, salt:hex
+  if (/^(sha256|sha512)[$:]/i.test(normalized)) {
+    const sep = normalized.includes('$') ? '$' : ':';
+    const parts = normalized.split(sep);
+    if (parts.length === 3) {
+      const alg = parts[0].toLowerCase();
+      const salt = parts[1];
+      const expectedHex = parts[2];
+      const candidateA = crypto.createHash(alg).update(`${salt}${password}`).digest('hex');
+      const candidateB = crypto.createHash(alg).update(`${password}${salt}`).digest('hex');
+      const candidateC = crypto.createHash(alg).update(`${salt}:${password}`).digest('hex');
+      if (
+        safeTimingEqualHex(candidateA, expectedHex) ||
+        safeTimingEqualHex(candidateB, expectedHex) ||
+        safeTimingEqualHex(candidateC, expectedHex)
+      ) {
+        return { valid: true, needsUpgrade: true };
+      }
+    }
+    return { valid: false, needsUpgrade: false };
+  }
+
+  if (normalized.includes(':')) {
+    const colonParts = normalized.split(':');
+    if (colonParts.length === 2 && /^[a-f0-9]{64}$/i.test(colonParts[1])) {
+      const [salt, expectedHex] = colonParts;
+      const candidateA = crypto.createHash('sha256').update(`${salt}:${password}`).digest('hex');
+      const candidateB = crypto.createHash('sha256').update(`${salt}${password}`).digest('hex');
+      if (safeTimingEqualHex(candidateA, expectedHex) || safeTimingEqualHex(candidateB, expectedHex)) {
+        return { valid: true, needsUpgrade: true };
+      }
+      return { valid: false, needsUpgrade: false };
+    }
+  }
+
+  // 4. Legacy raw unsalted SHA-256 (64 hex chars) or SHA-512 (128 hex chars)
+  if (/^[a-f0-9]{64}$/i.test(normalized)) {
+    const digest = crypto.createHash('sha256').update(password, 'utf8').digest('hex');
+    if (safeTimingEqualHex(digest, normalized)) {
+      return { valid: true, needsUpgrade: true };
+    }
+    return { valid: false, needsUpgrade: false };
+  }
+
+  if (/^[a-f0-9]{128}$/i.test(normalized)) {
+    const digest = crypto.createHash('sha512').update(password, 'utf8').digest('hex');
+    if (safeTimingEqualHex(digest, normalized)) {
+      return { valid: true, needsUpgrade: true };
+    }
+    return { valid: false, needsUpgrade: false };
+  }
+
+  return { valid: false, needsUpgrade: false };
 }
 
 function verifyEnvAdminPassword(passwordInput: string, envPassword: string): boolean {
@@ -1186,6 +1384,69 @@ function verifyEnvAdminPassword(passwordInput: string, envPassword: string): boo
   const b = Buffer.from(envPassword, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+interface PasswordResetPayload {
+  purpose: 'admin_pwd_reset';
+  codeHash: string;
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+function issuePasswordResetChallenge(): { resetToken: string; code: string; expiresAt: number } {
+  const code = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+  const now = Date.now();
+  const payload: PasswordResetPayload = {
+    purpose: 'admin_pwd_reset',
+    codeHash,
+    iat: now,
+    exp: now + PASSWORD_RESET_TTL_MS,
+    jti: crypto.randomBytes(12).toString('hex'),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(`reset:${encoded}`)
+    .digest('base64url');
+  return {
+    resetToken: `${encoded}.${sig}`,
+    code,
+    expiresAt: payload.exp,
+  };
+}
+
+function verifyPasswordResetChallenge(resetToken: string, code: string): PasswordResetPayload | null {
+  if (!resetToken || !code) return null;
+  const parts = String(resetToken).split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSigningSecret())
+      .update(`reset:${encoded}`)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as PasswordResetPayload;
+    if (!decoded || decoded.purpose !== 'admin_pwd_reset' || Date.now() > decoded.exp || !decoded.jti) {
+      return null;
+    }
+    if (usedResetTokenIds.has(decoded.jti)) {
+      return null;
+    }
+    const submittedHash = crypto.createHash('sha256').update(String(code).trim().toUpperCase()).digest('hex');
+    if (!safeTimingEqualHex(submittedHash, decoded.codeHash)) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
 }
 
 interface AdminSessionPayload {
@@ -1282,8 +1543,13 @@ function extractAdminTokenFromRequest(req: express.Request): string {
     return cookies[ADMIN_SESSION_COOKIE];
   }
   // EventSource cannot attach custom Authorization headers across origins; allow token query ONLY on SSE stream routes
-  if (req.path.includes('/events') && typeof req.query.adminToken === 'string') {
-    return req.query.adminToken.trim();
+  if (req.path.includes('/events')) {
+    const qToken = typeof req.query.token === 'string'
+      ? req.query.token.trim()
+      : typeof req.query.adminToken === 'string'
+      ? req.query.adminToken.trim()
+      : '';
+    if (qToken) return qToken;
   }
   return '';
 }
@@ -1657,7 +1923,7 @@ app.post('/api/admin/auth/setup', async (req, res) => {
 
 app.post('/api/admin/auth/login', async (req, res) => {
   try {
-    const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown');
+    const clientIp = extractClientIp(req);
     const now = Date.now();
     const recentFailures = (loginAttemptTracker.get(clientIp) || []).filter((ts) => now - ts < 15 * 60 * 1000);
     if (recentFailures.length >= 10) {
@@ -1687,9 +1953,16 @@ app.post('/api/admin/auth/login', async (req, res) => {
       });
     }
 
-    const valid = envPassword
-      ? verifyEnvAdminPassword(password, envPassword)
-      : verifyPasswordScrypt(password, storedHash);
+    let valid = false;
+    let needsHashUpgrade = false;
+
+    if (envPassword) {
+      valid = verifyEnvAdminPassword(password, envPassword);
+    } else {
+      const check = verifyAdminPasswordHash(password, storedHash);
+      valid = check.valid;
+      needsHashUpgrade = check.needsUpgrade;
+    }
 
     if (!valid) {
       recentFailures.push(now);
@@ -1698,6 +1971,28 @@ app.post('/api/admin/auth/login', async (req, res) => {
         success: false,
         error: 'Invalid administrator password.',
       });
+    }
+
+    // Non-destructively upgrade verified legacy hash (e.g. SHA-256) to salted scrypt
+    if (!envPassword && needsHashUpgrade) {
+      try {
+        const nextSettings = {
+          ...(published.settings || BASELINE_SETTINGS),
+          adminAuthHash: hashPasswordScrypt(password),
+          adminAuthUpdatedAt: new Date().toISOString(),
+        };
+        await savePublishedData({
+          settings: nextSettings,
+          portfolioItems: published.portfolio_items || published.portfolioItems || [],
+          leads: published.leads || [],
+          emailLogs: published.email_logs || published.emailLogs || [],
+          version: published.version || 1,
+          publishedAt: published.published_at || published.publishedAt || new Date().toISOString(),
+          publishNote: published.publish_note || published.publishNote || 'Upgraded admin credential hash to scrypt',
+        });
+      } catch (upgradeErr: any) {
+        console.warn('[ADMIN AUTH] Legacy hash upgrade skipped:', upgradeErr?.message || upgradeErr);
+      }
     }
 
     loginAttemptTracker.delete(clientIp);
@@ -1755,7 +2050,7 @@ app.post('/api/admin/auth/change-password', requireAdmin, async (req, res) => {
 
     const current = await getPublishedData();
     const storedHash = current?.settings?.adminAuthHash || '';
-    if (!verifyPasswordScrypt(currentPassword, storedHash)) {
+    if (!verifyAdminPasswordHash(currentPassword, storedHash).valid) {
       return res.status(401).json({ success: false, error: 'Current password is incorrect.' });
     }
 
@@ -1792,6 +2087,140 @@ app.post('/api/admin/auth/change-password', requireAdmin, async (req, res) => {
     return res.status(status).json({
       success: false,
       error: err?.message || 'Failed to update administrator password.',
+    });
+  }
+});
+
+app.post('/api/admin/auth/request-reset', async (req, res) => {
+  try {
+    const clientIp = extractClientIp(req);
+    const now = Date.now();
+    const attempts = (resetAttemptTracker.get(clientIp) || []).filter((ts) => now - ts < 15 * 60 * 1000);
+    if (attempts.length >= 4) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many recovery code requests. Please wait 15 minutes and try again.',
+      });
+    }
+
+    const envPassword = (process.env.ADMIN_PASSWORD || '').trim();
+    if (envPassword) {
+      return res.status(400).json({
+        success: false,
+        error: 'Administrator password is managed by ADMIN_PASSWORD in your hosting environment variables.',
+      });
+    }
+
+    attempts.push(now);
+    resetAttemptTracker.set(clientIp, attempts);
+
+    const published = await getPublishedData();
+    const destination = getDefaultEmailTo(published);
+    const challenge = issuePasswordResetChallenge();
+
+    const dispatchResult = await dispatchRealEmail({
+      to: destination,
+      from: getDefaultEmailFrom(),
+      subject: 'Graphics Punching Admin Portal — Password Recovery Code',
+      body: `A password recovery code was requested for the Graphics Punching Admin Portal.\n\nRECOVERY CODE: ${challenge.code}\nEXPIRES AT: ${new Date(challenge.expiresAt).toISOString()}\n\nIf you did not request this reset, you can safely ignore this email.`,
+    });
+
+    if (dispatchResult.notConfigured) {
+      return res.status(503).json({
+        success: false,
+        error: 'SMTP email transport is not configured. To reset access without SMTP, set ADMIN_PASSWORD in your deployment environment variables.',
+      });
+    }
+
+    if (!dispatchResult.sent) {
+      return res.status(502).json({
+        success: false,
+        error: dispatchResult.error || 'Failed to deliver recovery email via SMTP.',
+      });
+    }
+
+    const [localPart, domainPart] = destination.split('@');
+    const maskedEmail = localPart && domainPart
+      ? `${localPart.slice(0, 2)}***@${domainPart}`
+      : 'configured admin email';
+
+    return res.json({
+      success: true,
+      resetToken: challenge.resetToken,
+      expiresAt: challenge.expiresAt,
+      maskedRecipient: maskedEmail,
+      message: `A temporary 15-minute recovery code was emailed to ${maskedEmail}.`,
+    });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Unable to initiate password recovery.',
+    });
+  }
+});
+
+app.post('/api/admin/auth/confirm-reset', async (req, res) => {
+  try {
+    const envPassword = (process.env.ADMIN_PASSWORD || '').trim();
+    if (envPassword) {
+      return res.status(400).json({
+        success: false,
+        error: 'Password is managed by ADMIN_PASSWORD in deployment environment settings.',
+      });
+    }
+
+    const resetToken = String(req.body?.resetToken || '').trim();
+    const code = String(req.body?.code || '').trim();
+    const newPassword = String(req.body?.newPassword || '').trim();
+
+    if (!resetToken || !code || newPassword.length < 8) {
+      return res.status(400).json({
+        success: false,
+        error: 'Valid recovery code, challenge token, and new password (min 8 chars) are required.',
+      });
+    }
+
+    const verified = verifyPasswordResetChallenge(resetToken, code);
+    if (!verified) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid or expired recovery code.',
+      });
+    }
+
+    usedResetTokenIds.add(verified.jti);
+    const current = await getPublishedData();
+    const nextSettings = {
+      ...(current.settings || BASELINE_SETTINGS),
+      adminAuthHash: hashPasswordScrypt(newPassword),
+      adminAuthUpdatedAt: new Date().toISOString(),
+    };
+
+    await savePublishedData({
+      settings: nextSettings,
+      portfolioItems: current.portfolio_items || current.portfolioItems || [],
+      leads: current.leads || [],
+      emailLogs: current.email_logs || current.emailLogs || [],
+      version: current.version || 1,
+      publishedAt: current.published_at || current.publishedAt || new Date().toISOString(),
+      publishNote: current.publish_note || current.publishNote || 'Administrator password reset via email verification',
+    });
+
+    const freshSession = issueAdminSessionToken();
+    setAdminSessionCookie(req, res, freshSession.token);
+
+    return res.json({
+      success: true,
+      token: freshSession.token,
+      expiresAt: freshSession.expiresAt,
+      message: 'Administrator password reset successfully.',
+    });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Failed to confirm password reset.',
     });
   }
 });
@@ -2814,7 +3243,7 @@ app.post(
   ['/api/chatbot/message', '/api/chat/message'],
   async (req, res) => {
     try {
-      const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+      const clientIp = extractClientIp(req);
       const isAdmin = verifyAdminRequest(req);
       const {
         conversationId,
@@ -2927,41 +3356,40 @@ app.post(
 
       if (!duplicate) {
         conversation.messages.push(chatMessage);
-      }
+        conversation.lastMessage = chatMessage.content;
+        conversation.lastUpdatedAt = new Date().toISOString();
+        conversation.lastEventType = type;
 
-      conversation.lastMessage = chatMessage.content;
-      conversation.lastUpdatedAt = new Date().toISOString();
-      conversation.lastEventType = type;
+        if (chatMessage.role === 'user') {
+          conversation.unreadForAdmin = Number(conversation.unreadForAdmin || 0) + 1;
+          if (conversation.status === 'archived' || conversation.status === 'active' || !conversation.status) {
+            conversation.status = 'open';
+          }
 
-      if (chatMessage.role === 'user') {
-        conversation.unreadForAdmin = Number(conversation.unreadForAdmin || 0) + 1;
-        if (conversation.status === 'archived' || conversation.status === 'active' || !conversation.status) {
-          conversation.status = 'open';
+          const lowerText = rawContent.toLowerCase();
+          if (
+            lowerText.includes('quote') ||
+            lowerText.includes('price') ||
+            lowerText.includes('pricing') ||
+            lowerText.includes('human') ||
+            lowerText.includes('agent') ||
+            lowerText.includes('call') ||
+            lowerText.includes('speak') ||
+            lowerText.includes('problem') ||
+            lowerText.includes('issue') ||
+            lowerText.includes('urgent')
+          ) {
+            conversation.needsAdminFollowUp = true;
+          }
         }
 
-        const lowerText = rawContent.toLowerCase();
-        if (
-          lowerText.includes('quote') ||
-          lowerText.includes('price') ||
-          lowerText.includes('pricing') ||
-          lowerText.includes('human') ||
-          lowerText.includes('agent') ||
-          lowerText.includes('call') ||
-          lowerText.includes('speak') ||
-          lowerText.includes('problem') ||
-          lowerText.includes('issue') ||
-          lowerText.includes('urgent')
-        ) {
-          conversation.needsAdminFollowUp = true;
+        if (chatMessage.role === 'admin') {
+          conversation.unreadForVisitor = Number(conversation.unreadForVisitor || 0) + 1;
         }
-      }
-
-      if (chatMessage.role === 'admin') {
-        conversation.unreadForVisitor = Number(conversation.unreadForVisitor || 0) + 1;
       }
 
       // Stage 1: Authoritatively persist conversation first before any side effects or "Sent" response
-      const savedConversation = await saveConversation(conversation);
+      const savedConversation = duplicate ? conversation : await saveConversation(conversation);
       if (!savedConversation) {
         return res.status(503).json({
           success: false,
@@ -2976,24 +3404,21 @@ app.post(
       );
 
       console.log(
-        `[CHAT LIFECYCLE] stage=persisted convId=${savedConversation.id} msgId=${chatMessage.id} role=${chatMessage.role} chars=${chatMessage.content.length} totalUnread=${totalUnread}`
+        `[CHAT LIFECYCLE] stage=persisted convId=${savedConversation.id} msgId=${chatMessage.id} role=${chatMessage.role} duplicate=${duplicate} chars=${chatMessage.content.length} totalUnread=${totalUnread}`
       );
 
-      // Stage 2: Lead sync + single deduplicated email alert for user inquiries
-      let adminAlert: { attempted: boolean; deliveryStatus?: string; trackingId?: string; error?: string } = {
+      // Stage 2: Schedule non-blocking lead sync & single deduplicated email alert ONLY for new visitor ('user') messages
+      let adminAlert: { attempted: boolean; deliveryStatus?: string; trackingId?: string; recipient?: string } = {
         attempted: false,
       };
-      if (chatMessage.role === 'user') {
-        await syncConversationToLead(savedConversation);
 
-        const published = await getPublishedData();
+      if (!duplicate && chatMessage.role === 'user') {
+        const published = await getPublishedData().catch(() => null);
         const notifyEnabled = published?.settings?.chatbot?.notifyAdminOnInquiry !== false;
-        const recipientEmail =
-          published?.settings?.chatbot?.adminNotificationEmail ||
-          published?.settings?.emailSettings?.notificationEmail ||
-          'graphicspunching264@gmail.com';
+        const recipientEmail = getDefaultEmailTo(published);
+        const alreadyDispatched = sentChatEmailMessageIds.has(chatMessage.id);
 
-        if (notifyEnabled && !sentChatEmailMessageIds.has(chatMessage.id)) {
+        if (notifyEnabled && !alreadyDispatched) {
           sentChatEmailMessageIds.add(chatMessage.id);
           if (sentChatEmailMessageIds.size > 1000) {
             const first = sentChatEmailMessageIds.values().next().value;
@@ -3001,78 +3426,105 @@ app.post(
           }
 
           const chatTrackingId = `GP-CHAT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substring(2, 5).toUpperCase()}`;
+          const canonicalAppUrl = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://www.graphicspunching.com')
+            .trim()
+            .replace(/\/+$/, '');
+          const websiteUrl = savedConversation.sessionInfo?.url || canonicalAppUrl;
+          const adminConversationLink = `${canonicalAppUrl}/admin/#/live-chat?conv=${encodeURIComponent(savedConversation.id)}`;
+          const messageTimestamp = chatMessage.createdAt || new Date().toISOString();
+          const formattedDateTime = `${new Date(messageTimestamp).toLocaleString('en-US', {
+            timeZone: 'America/New_York',
+            dateStyle: 'medium',
+            timeStyle: 'medium',
+          })} EST (UTC: ${messageTimestamp})`;
+
+          const alertSubject = 'New Punchy AI Customer Message — Graphics Punching';
           const alertEmailBody = `======================================================================
-GRAPHICS PUNCHING • LIVE CUSTOMER INQUIRY NOTIFICATION
+GRAPHICS PUNCHING • NEW PUNCHY AI CUSTOMER MESSAGE
 ======================================================================
 
-CUSTOMER / VISITOR: ${savedConversation.visitorName || 'Website Visitor'}
-EMAIL: ${savedConversation.visitorEmail || 'Not yet provided in chat'}
-PHONE: ${savedConversation.visitorPhone || 'Not yet provided in chat'}
+VISITOR NAME: ${savedConversation.visitorName || 'Website Visitor'}
+VISITOR EMAIL: ${savedConversation.visitorEmail || 'Not provided'}
 CONVERSATION ID: ${savedConversation.id}
 MESSAGE ID: ${chatMessage.id}
-TIME: ${new Date().toLocaleString('en-US', { timeZone: 'America/New_York' })} (EST)
+DATE & TIME: ${formattedDateTime}
+WEBSITE URL: ${websiteUrl}
 
-MESSAGE CONTENT:
+LATEST VISITOR MESSAGE:
 "${chatMessage.content}"
 
-ADMIN INBOX LINK:
-https://www.graphicspunching.com/#/admin
+ADMIN CONVERSATION LINK:
+${adminConversationLink}
 
 ======================================================================
 Graphics Punching Studio — 24/7 Digital Intake & Production Desk
 graphicspunching264@gmail.com | +1 (607) 205-0030
 ======================================================================`;
 
-          const alertSubject = `[Live Chat] ${savedConversation.visitorName || 'Website Visitor'}: "${chatMessage.content.slice(0, 45)}${chatMessage.content.length > 45 ? '...' : ''}"`;
-
-          const dispatchResult = await dispatchRealEmail({
-            to: recipientEmail,
-            replyTo: savedConversation.visitorEmail || 'graphicspunching264@gmail.com',
-            subject: alertSubject,
-            body: alertEmailBody,
-          });
-
-          const alertStatus: 'sent' | 'queued' | 'failed' = dispatchResult.sent
-            ? 'sent'
-            : dispatchResult.notConfigured
-            ? 'queued'
-            : 'failed';
-
           adminAlert = {
             attempted: true,
-            deliveryStatus: alertStatus,
+            deliveryStatus: 'queued',
             trackingId: chatTrackingId,
-            error: dispatchResult.error,
+            recipient: recipientEmail,
           };
 
-          await recordDispatchedEmailLog({
-            to: recipientEmail,
-            recipientName: 'Administrator',
-            from: 'Punchy AI <graphicspunching264@gmail.com>',
-            replyTo: savedConversation.visitorEmail || 'graphicspunching264@gmail.com',
-            subject: alertSubject,
-            body: alertEmailBody,
-            status: alertStatus,
-            trackingId: chatTrackingId,
-            providerMessageId: dispatchResult.messageId || null,
-            error: dispatchResult.error || null,
-          });
+          // Run lead sync + SMTP email + email log asynchronously so slow/offline SMTP NEVER blocks chatbot responses
+          runBackgroundTask((async () => {
+            await syncConversationToLead(savedConversation);
+
+            const dispatchResult = await dispatchRealEmail({
+              to: recipientEmail,
+              from: getDefaultEmailFrom(),
+              replyTo: savedConversation.visitorEmail || getDefaultEmailFrom(),
+              subject: alertSubject,
+              body: alertEmailBody,
+            });
+
+            const alertStatus: 'sent' | 'queued' | 'failed' = dispatchResult.sent
+              ? 'sent'
+              : dispatchResult.notConfigured
+              ? 'queued'
+              : 'failed';
+
+            await recordDispatchedEmailLog({
+              to: recipientEmail,
+              recipientName: 'Administrator',
+              from: `Punchy AI <${getDefaultEmailFrom()}>`,
+              replyTo: savedConversation.visitorEmail || getDefaultEmailFrom(),
+              subject: alertSubject,
+              body: alertEmailBody,
+              status: alertStatus,
+              trackingId: chatTrackingId,
+              providerMessageId: dispatchResult.messageId || null,
+              error: dispatchResult.error || null,
+            });
+
+            console.log(
+              `[CHAT LIFECYCLE] stage=email_${alertStatus} convId=${savedConversation.id} msgId=${chatMessage.id} trackingId=${chatTrackingId} attempts=${dispatchResult.attempts ?? 0}`
+            );
+          })());
+        } else {
+          // Even when email alert is skipped/disabled, keep lead synced asynchronously
+          runBackgroundTask(syncConversationToLead(savedConversation));
         }
       }
 
       // Stage 3: Broadcast saved message to connected admin/matching visitor clients
-      broadcastLiveSiteUpdate({
-        type: 'chatbot_conversation_update',
-        conversation: savedConversation,
-        conversationId: savedConversation.id,
-        visitorId: savedConversation.visitorId,
-        newMessage: chatMessage,
-        totalUnread,
-        timestamp: new Date().toISOString(),
-      });
+      if (!duplicate) {
+        broadcastLiveSiteUpdate({
+          type: 'chatbot_conversation_update',
+          conversation: savedConversation,
+          conversationId: savedConversation.id,
+          visitorId: savedConversation.visitorId,
+          newMessage: chatMessage,
+          totalUnread,
+          timestamp: new Date().toISOString(),
+        });
+      }
 
       return res.json({
         success: true,
+        deduplicated: duplicate,
         conversationId: savedConversation.id,
         visitorId: savedConversation.visitorId,
         message: chatMessage,
@@ -3758,14 +4210,15 @@ app.post('/api/email/logs/clear', requireAdmin, async (req, res) => {
 
 // 9. Email Connection Verification Endpoint
 app.get('/api/email/status', (req, res) => {
-  const isSmtpConfigured = !!(
-    (process.env.SMTP_USER && process.env.SMTP_PASS) ||
-    (process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD)
-  );
+  const user = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').trim();
+  const isSmtpConfigured = Boolean(user && pass);
 
   res.json({
     success: true,
-    connectedEmail: process.env.SMTP_USER || process.env.GMAIL_USER || 'graphicspunching264@gmail.com',
+    connectedEmail: user || 'graphicspunching264@gmail.com',
+    fromEmail: getDefaultEmailFrom(),
+    notificationRecipient: (process.env.EMAIL_TO || 'graphicspunching264@gmail.com').trim(),
     status: isSmtpConfigured ? 'connected' : 'queued_mode',
     provider: isSmtpConfigured ? 'Authenticated SMTP / Gmail Transport' : 'Database Queue Ledger (Configure SMTP_PASS for live delivery)',
     activeServices: [
@@ -3877,7 +4330,8 @@ app.all('/api/*', (req, res) => {
 
 // Setup Vite middleware for development or serve dist in production
 async function setupServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, cors: true, hmr: false },
       appType: 'spa',

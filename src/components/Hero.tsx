@@ -65,7 +65,7 @@ export const Hero: React.FC<HeroProps> = ({ onOpenQuoteModal, onScrollToPortfoli
 
             {/* Massive Bold Heading */}
             <div className="space-y-1">
-              <h1 className="font-display font-black text-4xl sm:text-5xl md:text-6xl lg:text-7xl tracking-tight text-white uppercase leading-[0.94] break-words">
+              <h1 className="font-display font-black text-[30px] sm:text-5xl md:text-6xl lg:text-7xl tracking-tight text-white uppercase leading-[0.94] break-words">
                 {heroData.headline} <br />
                 <span className="text-[#FFC400] drop-shadow-[0_4px_24px_rgba(255,196,0,0.35)]">
                   {heroData.highlightedHeadline}

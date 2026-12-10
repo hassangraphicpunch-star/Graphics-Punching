@@ -72,7 +72,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
               {allPackages.filter(p => p.category === 'vector').map((pkg) => (
                 <div
                   key={pkg.id}
-                  className={`bg-zinc-950 rounded-3xl p-7 border flex flex-col justify-between transition-all duration-300 relative ${
+                  className={`bg-zinc-950 rounded-3xl p-5 sm:p-7 border flex flex-col justify-between transition-all duration-300 relative ${
                     pkg.popular
                       ? 'border-[#FFC400] shadow-[0_0_30px_rgba(255,196,0,0.15)] ring-1 ring-[#FFC400]/50'
                       : 'border-zinc-800 hover:border-zinc-700'
@@ -155,7 +155,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
               {allPackages.filter(p => p.category === 'digitizing').map((pkg) => (
                 <div
                   key={pkg.id}
-                  className={`bg-zinc-950 rounded-3xl p-7 border flex flex-col justify-between transition-all duration-300 relative ${
+                  className={`bg-zinc-950 rounded-3xl p-5 sm:p-7 border flex flex-col justify-between transition-all duration-300 relative ${
                     pkg.popular
                       ? 'border-[#FFC400] shadow-[0_0_30px_rgba(255,196,0,0.15)] ring-1 ring-[#FFC400]/50'
                       : 'border-zinc-800 hover:border-zinc-700'
@@ -221,7 +221,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
           </div>
 
           {/* Rush & Custom Volume Banner */}
-          <div className="mt-16 bg-gradient-to-r from-zinc-950 via-black to-zinc-950 p-8 sm:p-10 rounded-3xl border border-zinc-800 flex flex-col md:flex-row items-center justify-between gap-6">
+          <div className="mt-16 bg-gradient-to-r from-zinc-950 via-black to-zinc-950 p-5 sm:p-8 lg:p-10 rounded-3xl border border-zinc-800 flex flex-col md:flex-row items-center justify-between gap-6">
             <div className="space-y-2 max-w-2xl text-center md:text-left">
               <div className="inline-flex items-center gap-1.5 text-xs font-black text-[#FFC400] uppercase">
                 <Zap className="w-4 h-4" />
@@ -237,7 +237,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
 
             <button
               onClick={() => onNavigate('contact')}
-              className="bg-[#FFC400] hover:bg-[#ffcd1a] text-black font-extrabold text-xs uppercase tracking-wider px-8 py-4 rounded-xl shadow-lg transition-all cursor-pointer whitespace-nowrap"
+              className="w-full md:w-auto bg-[#FFC400] hover:bg-[#ffcd1a] text-black font-extrabold text-xs uppercase tracking-wider px-8 py-4 rounded-xl shadow-lg transition-all cursor-pointer whitespace-nowrap"
             >
               Request Rush Quote
             </button>

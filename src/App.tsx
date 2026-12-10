@@ -30,10 +30,40 @@ import { preloadPortfolioWatermarks } from './utils/watermark';
 function resolveRouteFromUrl(): string {
   if (typeof window === 'undefined') return 'home';
 
-  // 1. Check hash first (e.g. #/services, #services, #/pricing)
-  const rawHash = window.location.hash.replace(/^#\/?/, '').toLowerCase().trim();
-  // 2. Check pathname next (e.g. /services, /pricing, /admin)
-  const rawPath = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase().trim();
+  // Strip query parameters when resolving the top-level route so deep links like
+  // /admin/#/live-chat?conv=... or #/admin?conv=... resolve reliably.
+  const rawHash = window.location.hash
+    .replace(/^#\/?/, '')
+    .split('?')[0]
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase()
+    .trim();
+  const rawPath = window.location.pathname
+    .split('?')[0]
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase()
+    .trim();
+
+  const adminAliases = [
+    'admin',
+    'live-chat',
+    'chat',
+    'inbox',
+    'settings',
+    'email-chatbot',
+    'admin-portal',
+    'dashboard',
+    'login',
+  ];
+
+  if (
+    adminAliases.includes(rawHash) ||
+    rawHash.startsWith('admin/') ||
+    adminAliases.includes(rawPath) ||
+    rawPath.startsWith('admin/')
+  ) {
+    return 'admin';
+  }
 
   const candidate = rawHash || rawPath;
 
@@ -60,11 +90,6 @@ function resolveRouteFromUrl(): string {
 
   if (validPages.includes(candidate)) {
     return candidate;
-  }
-
-  // Admin aliases
-  if (['settings', 'email-chatbot', 'admin-portal', 'dashboard', 'login'].includes(candidate)) {
-    return 'admin';
   }
 
   // Common aliases

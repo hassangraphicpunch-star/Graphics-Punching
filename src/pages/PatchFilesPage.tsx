@@ -195,7 +195,7 @@ export const PatchFilesPage: React.FC<PatchFilesPageProps> = ({ onOpenQuoteModal
               </p>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
               <button
                 onClick={() => onNavigate('patch-design')}
                 className="bg-zinc-900 hover:bg-black text-white text-xs font-bold uppercase tracking-wider px-4 py-2.5 rounded-xl border border-zinc-800 transition-all flex items-center gap-1.5 cursor-pointer"

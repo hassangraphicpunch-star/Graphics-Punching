@@ -36,6 +36,23 @@ interface LiveVisitorChatInboxProps {
   onComposeTo?: (email: string, name: string) => void;
 }
 
+function getDeepLinkConversationId(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const searchParams = new URLSearchParams(window.location.search);
+    const fromSearch = searchParams.get('conv') || searchParams.get('conversationId');
+    if (fromSearch && fromSearch.trim()) return fromSearch.trim();
+
+    const hashQueryIdx = window.location.hash.indexOf('?');
+    if (hashQueryIdx !== -1) {
+      const hashParams = new URLSearchParams(window.location.hash.slice(hashQueryIdx + 1));
+      const fromHash = hashParams.get('conv') || hashParams.get('conversationId');
+      if (fromHash && fromHash.trim()) return fromHash.trim();
+    }
+  } catch {}
+  return null;
+}
+
 export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onComposeTo }) => {
   const {
     sseStatus,
@@ -52,7 +69,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
     markConversationUnreadLocally,
   } = useWebsiteSettings();
   const [conversations, setConversations] = useState<ChatConversation[]>([]);
-  const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [selectedConvId, setSelectedConvId] = useState<string | null>(() => getDeepLinkConversationId());
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'unread' | 'open' | 'in_progress' | 'resolved' | 'archived'>('all');
   const [replyText, setReplyText] = useState('');
@@ -65,6 +82,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const playedMessageIdsRef = useRef<Set<string>>(new Set());
+  const deepLinkConvRef = useRef<string | null>(getDeepLinkConversationId());
 
   // Play audio chime for incoming messages using Web Audio API
   const playChime = () => {
@@ -113,12 +131,20 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
             return data.conversations;
           });
 
-          // Default select first conversation if none selected
+          const targetDeepLinkId = deepLinkConvRef.current;
+          const deepLinkedConv = targetDeepLinkId
+            ? data.conversations.find((c: ChatConversation) => c.id === targetDeepLinkId)
+            : null;
+
+          // Prioritize deep-linked conversation if present, else keep current or default to first
           setSelectedConvId((currentSelected) => {
+            if (deepLinkedConv) {
+              deepLinkConvRef.current = null;
+              return deepLinkedConv.id;
+            }
             if (!currentSelected && data.conversations.length > 0) {
               return data.conversations[0].id;
             }
-            // If currently selected no longer exists, fallback to first
             if (
               currentSelected &&
               !data.conversations.some((c: ChatConversation) => c.id === currentSelected) &&
@@ -145,13 +171,26 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
     }
   };
 
-  // Initial load and continuous 3.5-second background polling fallback
+  // Initial load, hash deep-link watcher, and 3.5-second background polling fallback
   useEffect(() => {
     fetchConversations(false);
     const interval = setInterval(() => {
       fetchConversations(true);
     }, 3500);
-    return () => clearInterval(interval);
+    const handleHashChange = () => {
+      const linked = getDeepLinkConversationId();
+      if (linked) {
+        deepLinkConvRef.current = linked;
+        setSelectedConvId(linked);
+      }
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    window.addEventListener('popstate', handleHashChange);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('hashchange', handleHashChange);
+      window.removeEventListener('popstate', handleHashChange);
+    };
   }, []);
 
   // Listen to real-time events through centralized AdminSettingsContext stream
@@ -443,7 +482,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
             </div>
             <div>
               <p className="text-xs font-black uppercase tracking-wider">{lastNotification.title}</p>
-              <p className="text-xs font-medium opacity-90 truncate max-w-xl">{lastNotification.text}</p>
+              <p className="text-xs font-medium opacity-90 truncate max-w-full sm:max-w-xl">{lastNotification.text}</p>
             </div>
           </div>
           <button
@@ -553,7 +592,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={toggleSound}
               title={soundEnabled ? 'Chime sound is active' : 'Chime sound is muted'}

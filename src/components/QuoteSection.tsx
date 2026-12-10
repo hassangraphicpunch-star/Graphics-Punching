@@ -733,7 +733,7 @@ export const QuoteSection: React.FC<QuoteSectionProps> = ({
 
           {/* Right Column: Quote Request Form */}
           <div className="lg:col-span-8">
-            <div className="bg-white rounded-2xl border-2 border-zinc-900 p-6 sm:p-10 shadow-2xl relative">
+            <div className="bg-white rounded-2xl border-2 border-zinc-900 p-4 sm:p-8 lg:p-10 shadow-2xl relative">
               
               {isSubmitted ? (
                 /* Success Confirmation State */
@@ -814,7 +814,7 @@ export const QuoteSection: React.FC<QuoteSectionProps> = ({
                   )}
 
                   {/* Form destination badge */}
-                  <div className="bg-zinc-50 border border-zinc-200 rounded-xl px-3.5 py-2 flex items-center justify-between text-xs">
+                  <div className="bg-zinc-50 border border-zinc-200 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-2 text-zinc-600">
                       <Mail className="w-4 h-4 text-[#b88c00]" />
                       <span>Direct Inquiries Sent To: <strong className="text-black">{CONTACT_INFO.email}</strong></span>
@@ -1175,7 +1175,7 @@ export const QuoteSection: React.FC<QuoteSectionProps> = ({
                       )}
                     </button>
 
-                    <div className="flex items-center justify-between text-xs text-zinc-500 px-1 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 px-1 pt-1">
                       <span className="flex items-center gap-1.5">
                         <ShieldCheck className="w-3.5 h-3.5 text-[#b88c00]" />
                         <span>Direct delivery to {CONTACT_INFO.email}</span>

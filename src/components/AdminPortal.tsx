@@ -33,6 +33,37 @@ import { EmailHistoryLogs } from './admin/EmailHistoryLogs';
 import { ContactsDatabase } from './admin/ContactsDatabase';
 import { LiveVisitorChatInbox } from './admin/LiveVisitorChatInbox';
 
+type AdminTabSection = 'settings' | 'live-chat' | 'chatbot' | 'history' | 'contacts';
+
+function resolveAdminTabFromUrl(): AdminTabSection {
+  try {
+    if (typeof window !== 'undefined') {
+      const hash = window.location.hash.toLowerCase();
+      const search = window.location.search.toLowerCase();
+      const path = window.location.pathname.toLowerCase();
+      if (
+        hash.includes('live-chat') ||
+        hash.includes('conv=') ||
+        search.includes('conv=') ||
+        hash.includes('conversationid=') ||
+        search.includes('conversationid=') ||
+        hash.includes('chat') ||
+        search.includes('chat') ||
+        hash.includes('live') ||
+        search.includes('live') ||
+        hash.includes('inbox') ||
+        path.includes('live-chat')
+      ) {
+        return 'live-chat';
+      }
+      if (hash.includes('contacts') || search.includes('contacts')) return 'contacts';
+      if (hash.includes('history') || search.includes('history')) return 'history';
+      if (hash.includes('email') || search.includes('email')) return 'chatbot';
+    }
+  } catch {}
+  return 'settings';
+}
+
 export const AdminPortal: React.FC = () => {
   const {
     isAdminAuthenticated,
@@ -62,23 +93,22 @@ export const AdminPortal: React.FC = () => {
     syncFromServer,
   } = useWebsiteSettings();
 
-  const [activeMainSection, setActiveMainSection] = useState<
-    'settings' | 'live-chat' | 'chatbot' | 'history' | 'contacts'
-  >(() => {
-    try {
-      if (typeof window !== 'undefined') {
-        const hash = window.location.hash.toLowerCase();
-        const search = window.location.search.toLowerCase();
-        if (hash.includes('chat') || search.includes('chat') || hash.includes('live') || search.includes('live') || hash.includes('inbox')) {
-          return 'live-chat';
-        }
-        if (hash.includes('contacts') || search.includes('contacts')) return 'contacts';
-        if (hash.includes('history') || search.includes('history')) return 'history';
-        if (hash.includes('email') || search.includes('email')) return 'chatbot';
+  const [activeMainSection, setActiveMainSection] = useState<AdminTabSection>(resolveAdminTabFromUrl);
+
+  useEffect(() => {
+    const syncSectionFromLocation = () => {
+      const resolved = resolveAdminTabFromUrl();
+      if (resolved !== 'settings') {
+        setActiveMainSection(resolved);
       }
-    } catch {}
-    return 'settings';
-  });
+    };
+    window.addEventListener('hashchange', syncSectionFromLocation);
+    window.addEventListener('popstate', syncSectionFromLocation);
+    return () => {
+      window.removeEventListener('hashchange', syncSectionFromLocation);
+      window.removeEventListener('popstate', syncSectionFromLocation);
+    };
+  }, []);
   const [publishFeedback, setPublishFeedback] = useState<string | null>(null);
   const [permissionPromptDismissed, setPermissionPromptDismissed] = useState<boolean>(() => {
     try {

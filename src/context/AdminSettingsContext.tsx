@@ -627,7 +627,9 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
         });
         notif.onclick = () => {
           window.focus();
-          window.location.hash = '#/admin';
+          window.location.hash = conversationId
+            ? `#/admin?conv=${encodeURIComponent(conversationId)}`
+            : '#/admin';
           notif.close();
         };
       } catch {}

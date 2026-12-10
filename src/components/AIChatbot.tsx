@@ -75,7 +75,17 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     }
   });
 
-  const [conversationId] = useState<string>(() => {
+  const persistConversationId = (cid: string) => {
+    try {
+      localStorage.setItem('gp_chat_conv_id', cid);
+      sessionStorage.setItem('gp_chat_conv_id', cid);
+      if (typeof document !== 'undefined') {
+        document.cookie = `gp_chat_conv_id=${encodeURIComponent(cid)}; path=/; max-age=31536000; SameSite=Lax`;
+      }
+    } catch {}
+  };
+
+  const [conversationId, setConversationId] = useState<string>(() => {
     try {
       let cid = localStorage.getItem('gp_chat_conv_id') || sessionStorage.getItem('gp_chat_conv_id');
       if (!cid && typeof document !== 'undefined') {
@@ -85,11 +95,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
       if (!cid) {
         cid = `conv-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
       }
-      localStorage.setItem('gp_chat_conv_id', cid);
-      sessionStorage.setItem('gp_chat_conv_id', cid);
-      if (typeof document !== 'undefined') {
-        document.cookie = `gp_chat_conv_id=${encodeURIComponent(cid)}; path=/; max-age=31536000; SameSite=Lax`;
-      }
+      persistConversationId(cid);
       return cid;
     } catch {
       return `conv-${Date.now()}`;
@@ -243,6 +249,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
               role: m.role === 'admin' ? 'assistant' : m.role,
               content: m.role === 'admin' ? `🛡️ **Administrator**: ${m.content}` : m.content,
               timestamp: m.timestamp,
+              status: m.role === 'user' ? 'sent' : undefined,
               suggestedAction: m.suggestedAction,
             }));
             if (mapped.length > 0) {
@@ -293,6 +300,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
                     ? `🛡️ **Administrator**: ${m.content}`
                     : m.content,
                 timestamp: m.timestamp,
+                status: m.role === 'user' ? 'sent' : undefined,
                 suggestedAction: m.suggestedAction,
               }));
               return [...prev, ...mappedNew];
@@ -310,92 +318,6 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     setTimeout(() => {
       setNotificationToast(null);
     }, 4500);
-  };
-
-  // Helper to automatically notify administrator via email on special chatbot interactions
-  const notifyAdminOfInteraction = async ({
-    selectedInquiry,
-    eventType = 'user_message',
-    actionDetails,
-    conversationSnapshot,
-    messageId,
-  }: {
-    selectedInquiry: string;
-    eventType: 'quick_reply' | 'user_message' | 'quick_action' | 'message_click';
-    actionDetails?: any;
-    conversationSnapshot?: ChatMessage[];
-    messageId?: string;
-  }) => {
-    if (chatbotConfig?.notifyAdminOnInquiry === false) {
-      return;
-    }
-
-    const formattedDateTime = new Date().toLocaleString('en-US', {
-      weekday: 'short',
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      timeZoneName: 'short',
-    });
-
-    const activeConversation = conversationSnapshot || messages;
-    const rawTarget =
-      chatbotConfig?.adminNotificationEmail ||
-      settings.emailSettings?.notificationEmail ||
-      'graphicspunching264@gmail.com';
-    const adminTarget = rawTarget
-      .split(',')
-      .map((s: string) => s.trim())
-      .filter((s: string) => s && !s.toLowerCase().includes('hassangraphicpunch'))
-      .join(', ') || 'graphicspunching264@gmail.com';
-
-    const sessionInfo = {
-      conversationId,
-      visitorId,
-      url: window.location.href,
-      path: window.location.hash || window.location.pathname,
-      platform: typeof navigator !== 'undefined' ? navigator.platform : 'Web',
-      viewport: typeof window !== 'undefined' ? `${window.innerWidth}x${window.innerHeight}` : 'Desktop',
-      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Unknown',
-    };
-
-    try {
-      const res = await fetch('/api/chatbot/notify-admin', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          conversationId,
-          visitorId,
-          messageId,
-          selectedInquiry,
-          eventType,
-          timestamp: formattedDateTime,
-          conversation: activeConversation.map((m) => ({
-            role: m.role,
-            content: m.content,
-            timestamp: m.timestamp,
-          })),
-          adminEmail: adminTarget,
-          actionDetails,
-          sessionInfo,
-        }),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.success) {
-        const firstRecipient = adminTarget.split(/[,;]+/)[0].trim();
-        if (data.deliveryStatus === 'sent') {
-          showTimedToast(`Alert emailed to admin (${firstRecipient})`);
-        } else {
-          showTimedToast('Inquiry flagged for support desk');
-        }
-      }
-    } catch (err) {
-      console.warn('Error recording admin email notification:', err);
-    }
   };
 
   // Auto-scroll to bottom of messages
@@ -486,8 +408,11 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
           setMessages((prev) =>
             prev.map((m) => (m.id === userMessageId ? { ...m, status: 'sent' } : m))
           );
-          if (postJson.adminAlert?.deliveryStatus === 'sent') {
-            showTimedToast('Message saved & alert sent to support desk');
+          if (
+            postJson.adminAlert?.deliveryStatus === 'sent' ||
+            postJson.adminAlert?.deliveryStatus === 'queued'
+          ) {
+            showTimedToast('Message delivered & support desk notified');
           }
           break;
         }
@@ -574,29 +499,128 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     }
   };
 
-  const handleQuickPromptClick = (prompt: string) => {
-    handleSendMessage(prompt, 'quick_reply');
-  };
+  const retryFailedMessage = async (failedMsg: ChatMessage) => {
+    if (isLoading || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+    setIsLoading(true);
 
-  const handleMessageClick = async (msg: ChatMessage) => {
-    const text = `[Topic Inquiry] "${msg.content.slice(0, 150)}" [${msg.role}]`;
-    const msgId = `click-${Date.now()}`;
+    setMessages((prev) =>
+      prev.map((m) => (m.id === failedMsg.id ? { ...m, status: 'sending' } : m))
+    );
+
+    let messagePostedSuccessfully = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const postRes = await fetch('/api/chatbot/message', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: failedMsg.id,
+            conversationId,
+            visitorId,
+            visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
+            message: failedMsg.content,
+            role: 'user',
+            type: 'user_message',
+            sessionInfo: {
+              conversationId,
+              visitorId,
+              url: window.location.href,
+              platform: typeof navigator !== 'undefined' ? navigator.platform : 'Web',
+              viewport: typeof window !== 'undefined' ? `${window.innerWidth}x${window.innerHeight}` : 'Desktop',
+            },
+          }),
+        });
+        const postJson = await postRes.json().catch(() => null);
+        if (postRes.ok && postJson?.success) {
+          messagePostedSuccessfully = true;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === failedMsg.id ? { ...m, status: 'sent' } : m))
+          );
+          if (
+            postJson.adminAlert?.deliveryStatus === 'sent' ||
+            postJson.adminAlert?.deliveryStatus === 'queued'
+          ) {
+            showTimedToast('Message delivered & support desk notified');
+          }
+          break;
+        }
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+
+    if (!messagePostedSuccessfully) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === failedMsg.id ? { ...m, status: 'failed' } : m))
+      );
+      setIsLoading(false);
+      isSubmittingRef.current = false;
+      return;
+    }
+
     try {
-      await fetch('/api/chatbot/message', {
+      const response = await fetch('/api/gemini/chat', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          id: msgId,
           conversationId,
           visitorId,
-          visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
-          message: text,
-          role: 'user',
-          type: 'message_click',
+          messages: messages.map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          settings: {
+            botName: chatbotConfig.botName,
+            botRole: chatbotConfig.botRole,
+            tone: chatbotConfig.tone,
+            customKnowledge: chatbotConfig.customKnowledge,
+            supportEmail: chatbotConfig.supportEmail || settings.contact.email,
+            supportPhone: chatbotConfig.supportPhone || settings.contact.phone,
+          },
         }),
       });
-    } catch {}
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.error || `HTTP error ${response.status}`);
+      }
+      const persistedAssistant = data.assistantMessage;
+      const assistantMessage: ChatMessage = {
+        id: persistedAssistant?.id || `assistant-${Date.now()}`,
+        role: 'assistant',
+        content: persistedAssistant?.content || data.reply,
+        timestamp:
+          persistedAssistant?.timestamp ||
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        suggestedAction: persistedAssistant?.suggestedAction || data.suggestedAction,
+      };
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === assistantMessage.id)) return prev;
+        return [...prev, assistantMessage];
+      });
+    } catch {
+      const supportEmail = chatbotConfig.supportEmail || settings.contact.email || 'graphicspunching264@gmail.com';
+      const supportPhone = chatbotConfig.supportPhone || settings.contact.phone || '+1 (607) 205-0030';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `notice-${Date.now()}`,
+          role: 'assistant',
+          content: `Your message has been delivered to our support team, but automated AI replies are temporarily unavailable. A specialist will reply here shortly, or you can reach us directly at **${supportEmail}** / **${supportPhone}**.`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          suggestedAction: { type: 'quote', label: '⚡ Request Instant Quote' },
+        },
+      ]);
+    } finally {
+      setIsLoading(false);
+      isSubmittingRef.current = false;
+    }
+  };
+
+  const handleQuickPromptClick = (prompt: string) => {
+    handleSendMessage(prompt, 'quick_reply');
   };
 
   const handleHeaderQuoteClick = async () => {
@@ -670,6 +694,10 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
   };
 
   const handleResetChat = () => {
+    const newConvId = `conv-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+    persistConversationId(newConvId);
+    setConversationId(newConvId);
+    setHasUnread(false);
     setMessages([
       {
         id: `welcome-${Date.now()}`,
@@ -814,8 +842,8 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
             isMinimized
               ? 'w-72 sm:w-80 h-16'
               : isMaximized
-              ? 'w-[calc(100vw-24px)] sm:w-[580px] md:w-[680px] h-[720px] max-h-[calc(100vh-40px)]'
-              : 'w-[calc(100vw-32px)] sm:w-[410px] md:w-[440px] h-[580px] max-h-[calc(100vh-100px)]'
+              ? 'w-[calc(100vw-24px)] sm:w-[580px] md:w-[680px] h-[720px] max-h-[calc(100dvh-24px)]'
+              : 'w-[calc(100vw-24px)] sm:w-[410px] md:w-[440px] h-[580px] max-h-[calc(100dvh-96px)]'
           }`}
         >
           {/* A. HEADER */}
@@ -949,12 +977,10 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
                         )}
 
                         <div
-                          onClick={() => handleMessageClick(msg)}
-                          title="Click to notify administrator about this inquiry topic"
-                          className={`p-3.5 rounded-2xl leading-relaxed cursor-pointer transition-all hover:ring-1 hover:ring-[#FFC400]/50 ${
+                          className={`p-3.5 rounded-2xl leading-relaxed transition-all ${
                             isAssistant
-                              ? 'bg-zinc-900/90 text-zinc-200 border border-zinc-800 rounded-bl-sm shadow-md hover:bg-zinc-850'
-                              : 'bg-[#FFC400] text-zinc-950 font-medium rounded-br-sm shadow-md hover:brightness-105'
+                              ? 'bg-zinc-900/90 text-zinc-200 border border-zinc-800 rounded-bl-sm shadow-md'
+                              : 'bg-[#FFC400] text-zinc-950 font-medium rounded-br-sm shadow-md'
                           }`}
                         >
                           {isAssistant ? (
@@ -1006,7 +1032,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    handleSendMessage(msg.content);
+                                    retryFailedMessage(msg);
                                   }}
                                   className="underline text-red-300 hover:text-white cursor-pointer ml-0.5"
                                 >

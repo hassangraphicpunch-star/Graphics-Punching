@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import request from 'supertest';
 import app, {
   configureStorageForTests,
@@ -6,6 +8,7 @@ import app, {
   setGeminiClientForTests,
   setMailTransporterForTests,
   normalizeEmailAttachment,
+  flushBackgroundTasksForTests,
 } from '../server';
 
 const ORIGINAL_ENV = { ...process.env };
@@ -485,6 +488,295 @@ describe('Graphics Punching Security, Persistence, Chatbot, AI & Email API', () 
       expect(leadRes.body.success).toBe(true);
       expect(leadRes.body.emailDeliveryStatus).toBe('sent');
       expect(sentMailCount).toBe(1);
+    });
+  });
+
+  describe('8. Admin Auth Legacy Hash Compatibility, Recovery & SSE Query Token', () => {
+    it('authenticates legacy stored SHA-256 admin password hashes in Supabase, preserves hash on bad login, and upgrades to scrypt', async () => {
+      const legacyPassword = 'LegacyStudioPassword2025!';
+      const legacySha256Hex = crypto.createHash('sha256').update(legacyPassword).digest('hex');
+
+      let storedRow: any = {
+        id: 'production',
+        settings: {
+          adminAuthHash: legacySha256Hex,
+        },
+        portfolio_items: [],
+        leads: [],
+        email_logs: [],
+        version: 1,
+        published_at: new Date().toISOString(),
+      };
+
+      process.env.SUPABASE_URL = 'https://mock-project.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+      configureStorageForTests({
+        forceLocalInMemory: false,
+        supabaseFetchOverride: async (input: any, init?: any) => {
+          const urlStr = String(input);
+          if (urlStr.includes('/rest/v1/site_state')) {
+            if (!init?.method || init.method === 'GET') {
+              return new Response(JSON.stringify([storedRow]), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+            if (init.method === 'POST') {
+              const payload = JSON.parse(String(init.body || '{}'));
+              storedRow = { ...storedRow, ...payload };
+              return new Response(JSON.stringify([storedRow]), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+          }
+          return new Response('[]', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      });
+
+      // Wrong password must return 401 and NOT overwrite legacy hash
+      const badLogin = await request(app)
+        .post('/api/admin/auth/login')
+        .send({ password: 'WrongPassword123' });
+      expect(badLogin.status).toBe(401);
+      expect(storedRow.settings.adminAuthHash).toBe(legacySha256Hex);
+
+      // Valid legacy password succeeds AND upgrades stored hash to scrypt$
+      const okLogin = await request(app)
+        .post('/api/admin/auth/login')
+        .send({ password: legacyPassword });
+      expect(okLogin.status).toBe(200);
+      expect(okLogin.body.success).toBe(true);
+      expect(String(storedRow.settings.adminAuthHash).startsWith('scrypt$')).toBe(true);
+
+      // Subsequent login against upgraded scrypt$ hash also succeeds
+      const secondLogin = await request(app)
+        .post('/api/admin/auth/login')
+        .send({ password: legacyPassword });
+      expect(secondLogin.status).toBe(200);
+      expect(secondLogin.body.success).toBe(true);
+    });
+
+    it('supports SMTP-verified admin password recovery and rejects replay codes', async () => {
+      await request(app)
+        .post('/api/admin/auth/setup')
+        .send({ password: 'OriginalAdminPassword!1' });
+
+      let resetMail: any = null;
+      setMailTransporterForTests({
+        sendMail: async (mail: any) => {
+          resetMail = mail;
+          return { messageId: '<reset-code@graphicspunching.com>' };
+        },
+      });
+
+      const reqReset = await request(app)
+        .post('/api/admin/auth/request-reset')
+        .send({});
+      expect(reqReset.status).toBe(200);
+      expect(reqReset.body.success).toBe(true);
+      expect(resetMail?.text).toBeTruthy();
+
+      // Code must never be leaked in HTTP response
+      expect(JSON.stringify(reqReset.body)).not.toMatch(/RECOVERY CODE:/);
+
+      const codeMatch = String(resetMail.text).match(/RECOVERY CODE:\s*([A-Z0-9]{8})/);
+      expect(codeMatch).not.toBeNull();
+      const recoveryCode = codeMatch![1];
+
+      const confirmRes = await request(app)
+        .post('/api/admin/auth/confirm-reset')
+        .send({
+          resetToken: reqReset.body.resetToken,
+          code: recoveryCode,
+          newPassword: 'RecoveredAdminPassword!2',
+        });
+      expect(confirmRes.status).toBe(200);
+      expect(confirmRes.body.success).toBe(true);
+      expect(confirmRes.body.token).toBeTruthy();
+
+      // Replay must be rejected
+      const replayRes = await request(app)
+        .post('/api/admin/auth/confirm-reset')
+        .send({
+          resetToken: reqReset.body.resetToken,
+          code: recoveryCode,
+          newPassword: 'AnotherPassword!3',
+        });
+      expect(replayRes.status).toBe(401);
+
+      // Login works with new password and fails with old password
+      const oldLogin = await request(app)
+        .post('/api/admin/auth/login')
+        .send({ password: 'OriginalAdminPassword!1' });
+      expect(oldLogin.status).toBe(401);
+
+      const newLogin = await request(app)
+        .post('/api/admin/auth/login')
+        .send({ password: 'RecoveredAdminPassword!2' });
+      expect(newLogin.status).toBe(200);
+    });
+
+    it('authenticates SSE /api/site/events?role=admin&token=... via query token and rejects invalid tokens', async () => {
+      await request(app)
+        .post('/api/admin/auth/setup')
+        .send({ password: 'SseTokenPassword!1' });
+      const login = await request(app)
+        .post('/api/admin/auth/login')
+        .send({ password: 'SseTokenPassword!1' });
+      const adminToken = login.body.token;
+
+      const invalidSse = await request(app).get('/api/site/events?role=admin&token=bad-token');
+      expect(invalidSse.status).toBe(401);
+
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      try {
+        const addr = server.address() as any;
+        const packetReceived = await new Promise<string>((resolve, reject) => {
+          const req = http.get(
+            `http://127.0.0.1:${addr.port}/api/site/events?role=admin&token=${encodeURIComponent(adminToken)}`,
+            (res) => {
+              expect(res.statusCode).toBe(200);
+              let buf = '';
+              res.on('data', (chunk) => {
+                buf += chunk.toString('utf8');
+                if (buf.includes('"type":"connected"')) {
+                  req.destroy();
+                  res.destroy();
+                  resolve(buf);
+                }
+              });
+              res.on('error', () => resolve(buf));
+            }
+          );
+          req.on('error', reject);
+        });
+        expect(packetReceived).toContain('"type":"connected"');
+        expect(packetReceived).toContain('"role":"admin"');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+  });
+
+  describe('9. Non-Blocking Punchy AI Notifications, Exact Template & Retry Recovery', () => {
+    it('returns HTTP 200 immediately without awaiting slow SMTP, sends exact email template with deep link, skips non-user roles, and deduplicates retries', async () => {
+      process.env.EMAIL_TO = 'graphicspunching264@gmail.com';
+      process.env.EMAIL_FROM = 'graphicspunching264@gmail.com';
+      process.env.APP_URL = 'https://www.graphicspunching.com';
+
+      await request(app)
+        .post('/api/admin/auth/setup')
+        .send({ password: 'ChatbotAlertAdmin!1' });
+      const login = await request(app)
+        .post('/api/admin/auth/login')
+        .send({ password: 'ChatbotAlertAdmin!1' });
+      const adminToken = login.body.token;
+
+      const dispatchedMails: any[] = [];
+      let smtpAttempts = 0;
+      setMailTransporterForTests({
+        sendMail: async (mail: any) => {
+          smtpAttempts++;
+          // Delay 350ms on first real attempt + test transient retry recovery
+          await new Promise((r) => setTimeout(r, 150));
+          if (smtpAttempts === 1) {
+            const transientErr: any = new Error('Temporary ETIMEDOUT');
+            transientErr.code = 'ETIMEDOUT';
+            throw transientErr;
+          }
+          dispatchedMails.push(mail);
+          return { messageId: `<punchy-alert-${smtpAttempts}@graphicspunching.com>` };
+        },
+      });
+
+      const convId = 'conv-alert-e2e-1';
+      const msgId = 'msg-user-e2e-1';
+      const startedAt = Date.now();
+      const postRes = await request(app)
+        .post('/api/chatbot/message')
+        .send({
+          id: msgId,
+          conversationId: convId,
+          visitorId: 'visitor-alert-1',
+          visitorName: 'Sarah Jenkins',
+          visitorEmail: 'sarah@embroiderystudio.example',
+          message: 'Need 500 left-chest DST logos digitized by Friday.',
+          role: 'user',
+          sessionInfo: {
+            url: 'https://www.graphicspunching.com/pricing',
+          },
+        });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(postRes.status).toBe(200);
+      expect(postRes.body.success).toBe(true);
+      expect(elapsedMs).toBeLessThan(200);
+      expect(postRes.body.adminAlert?.deliveryStatus).toBe('queued');
+
+      // Duplicate retry with identical message ID must not append duplicate message or trigger extra email
+      const retryRes = await request(app)
+        .post('/api/chatbot/message')
+        .send({
+          id: msgId,
+          conversationId: convId,
+          visitorId: 'visitor-alert-1',
+          visitorName: 'Sarah Jenkins',
+          visitorEmail: 'sarah@embroiderystudio.example',
+          message: 'Need 500 left-chest DST logos digitized by Friday.',
+          role: 'user',
+        });
+      expect(retryRes.status).toBe(200);
+      expect(retryRes.body.deduplicated).toBe(true);
+
+      // Assistant / admin messages must NOT send notification emails
+      await request(app)
+        .post('/api/chatbot/message')
+        .send({
+          id: 'msg-assistant-e2e-1',
+          conversationId: convId,
+          visitorId: 'visitor-alert-1',
+          message: 'Sure! Our left-chest flat rate is $10.',
+          role: 'assistant',
+        });
+
+      await flushBackgroundTasksForTests();
+
+      // Should have retried transient failure once and delivered exactly 1 email
+      expect(smtpAttempts).toBe(2);
+      expect(dispatchedMails).toHaveLength(1);
+
+      const alertMail = dispatchedMails[0];
+      expect(alertMail.to).toBe('graphicspunching264@gmail.com');
+      expect(alertMail.subject).toBe('New Punchy AI Customer Message — Graphics Punching');
+      expect(alertMail.text).toContain('Sarah Jenkins');
+      expect(alertMail.text).toContain('sarah@embroiderystudio.example');
+      expect(alertMail.text).toContain(convId);
+      expect(alertMail.text).toContain('Need 500 left-chest DST logos digitized by Friday.');
+      expect(alertMail.text).toContain('https://www.graphicspunching.com');
+      expect(alertMail.text).toContain(`https://www.graphicspunching.com/admin/#/live-chat?conv=${convId}`);
+
+      // Verify single user message persisted and email log recorded as 'sent'
+      const convRes = await request(app)
+        .get(`/api/chatbot/conversations`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(convRes.status).toBe(200);
+      const savedConv = convRes.body.conversations.find((c: any) => c.id === convId);
+      expect(savedConv.unreadForAdmin).toBe(1);
+      expect(savedConv.messages.filter((m: any) => m.role === 'user')).toHaveLength(1);
+
+      const adminData = await request(app)
+        .get('/api/admin/data')
+        .set('Authorization', `Bearer ${adminToken}`);
+      const alertLog = adminData.body.data.emailLogs.find(
+        (l: any) => l.subject === 'New Punchy AI Customer Message — Graphics Punching'
+      );
+      expect(alertLog?.status).toBe('sent');
     });
   });
 });

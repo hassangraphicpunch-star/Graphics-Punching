@@ -191,15 +191,15 @@ export const PatchPortfolioGallery: React.FC<PatchPortfolioGalleryProps> = ({
               <WatermarkOverlay position="diagonal" opacity={0.22} />
 
               {/* Split-Screen Indicator Pills */}
-              <div className="absolute top-3 inset-x-3 flex items-center justify-between pointer-events-none z-10">
-                <div className="bg-black/85 backdrop-blur-md text-white border border-zinc-700/80 text-[10px] sm:text-xs font-black uppercase px-2.5 py-1 rounded-lg shadow-lg flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-[#FFC400]" />
-                  <span>Left: Standalone Patch</span>
+              <div className="absolute top-3 inset-x-3 flex items-center justify-between gap-1.5 pointer-events-none z-10">
+                <div className="bg-black/85 backdrop-blur-md text-white border border-zinc-700/80 text-[10px] sm:text-xs font-black uppercase px-2.5 py-1 rounded-lg shadow-lg flex items-center gap-1.5 max-w-[48%]">
+                  <span className="w-2 h-2 rounded-full bg-[#FFC400] shrink-0" />
+                  <span className="truncate">Left: Standalone Patch</span>
                 </div>
                 
-                <div className="bg-black/85 backdrop-blur-md text-[#FFC400] border border-[#FFC400]/40 text-[10px] sm:text-xs font-black uppercase px-2.5 py-1 rounded-lg shadow-lg flex items-center gap-1.5">
-                  <span>Right: On {item.applicationGarment.split('&')[0].trim()}</span>
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[#FFC400]" />
+                <div className="bg-black/85 backdrop-blur-md text-[#FFC400] border border-[#FFC400]/40 text-[10px] sm:text-xs font-black uppercase px-2.5 py-1 rounded-lg shadow-lg flex items-center gap-1.5 max-w-[48%]">
+                  <span className="truncate">Right: On {item.applicationGarment.split('&')[0].trim()}</span>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#FFC400] shrink-0" />
                 </div>
               </div>
 
@@ -281,7 +281,7 @@ export const PatchPortfolioGallery: React.FC<PatchPortfolioGalleryProps> = ({
               </div>
 
               {/* Action Buttons */}
-              <div className="mt-5 pt-4 border-t border-zinc-800 flex items-center justify-between gap-3">
+              <div className="mt-5 pt-4 border-t border-zinc-800 flex flex-wrap items-center justify-between gap-3">
                 <button
                   type="button"
                   onClick={() => setActiveItemModal(item)}
