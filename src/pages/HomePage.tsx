@@ -359,7 +359,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenQuoteModal
               </div>
 
               <div className="pt-6 mt-4 border-t border-zinc-850 flex items-center justify-between">
-                <span className="text-xs text-zinc-400">Starting at only $20</span>
+                <span className="text-xs text-zinc-400">Starting at only $15</span>
                 <button
                   type="button"
                   onClick={() => onOpenQuoteModal('embroidery', 'standard-cap-chest')}
@@ -466,7 +466,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenQuoteModal
                   </li>
                   <li className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-[#FFC400] shrink-0" />
-                    <span>Flat-rate cap / chest digitizing starting at only $20</span>
+                    <span>Flat-rate cap / chest digitizing starting at only $15</span>
                   </li>
                 </ul>
               </div>

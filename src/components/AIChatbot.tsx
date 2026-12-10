@@ -41,13 +41,8 @@ interface AIChatbotProps {
 }
 
 export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNavigate }) => {
-  const { settings, addEmailLog } = useAdminSettings();
+  const { settings } = useAdminSettings();
   const chatbotConfig = settings.chatbot;
-
-  // Don't render anything if the chatbot is disabled in Management Portal
-  if (!chatbotConfig || chatbotConfig.enabled === false) {
-    return null;
-  }
 
   const [isOpen, setIsOpen] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
@@ -119,12 +114,14 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
 
   // Real-time SSE listener for live replies sent by the Administrator from the Portal
   useEffect(() => {
+    if (!chatbotConfig || chatbotConfig.enabled === false) return;
     let eventSource: EventSource | null = null;
     let reconnectTimeout: any = null;
     let isMounted = true;
+    let consecutiveDrops = 0;
 
     const connect = () => {
-      if (!isMounted) return;
+      if (!isMounted || consecutiveDrops >= 2) return;
       try {
         eventSource = new EventSource(
           `/api/site/events?role=visitor&conversationId=${encodeURIComponent(
@@ -132,7 +129,13 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
           )}&visitorId=${encodeURIComponent(visitorId)}`
         );
 
-        eventSource.addEventListener('ping', () => {});
+        eventSource.onopen = () => {
+          consecutiveDrops = 0;
+        };
+
+        eventSource.addEventListener('ping', () => {
+          consecutiveDrops = 0;
+        });
 
         eventSource.onmessage = (event) => {
           try {
@@ -188,16 +191,15 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
         };
 
         eventSource.onerror = () => {
-          if (eventSource && eventSource.readyState === EventSource.CONNECTING) {
-            return;
-          }
+          consecutiveDrops += 1;
           if (eventSource) {
             try {
               eventSource.close();
             } catch {}
             eventSource = null;
           }
-          if (isMounted) {
+          // Stop reconnecting after 2 drops so serverless hosts don't spin; background polling handles sync
+          if (isMounted && consecutiveDrops < 2) {
             clearTimeout(reconnectTimeout);
             reconnectTimeout = setTimeout(connect, 3000);
           }
@@ -214,7 +216,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
       if (eventSource) eventSource.close();
       clearTimeout(reconnectTimeout);
     };
-  }, [conversationId, visitorId]);
+  }, [conversationId, visitorId, chatbotConfig?.enabled]);
 
   // Restore conversation history from server on mount
   useEffect(() => {
@@ -259,7 +261,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     };
   }, [conversationId, visitorId]);
 
-  // Gentle background poll every 6s while chat is open to ensure no admin reply is missed
+  // Reliable background poll every 4s while chat is open to ensure no admin reply is missed
   useEffect(() => {
     if (!isOpen) return;
     const pollInterval = setInterval(async () => {
@@ -298,30 +300,37 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
           }
         }
       } catch {}
-    }, 6000);
+    }, 4000);
 
     return () => clearInterval(pollInterval);
-  }, [isOpen, conversationId]);
+  }, [isOpen, conversationId, visitorId]);
 
-  // Helper to automatically notify administrator via email on chatbot interactions
+  const showTimedToast = (text: string) => {
+    setNotificationToast({ show: true, text });
+    setTimeout(() => {
+      setNotificationToast(null);
+    }, 4500);
+  };
+
+  // Helper to automatically notify administrator via email on special chatbot interactions
   const notifyAdminOfInteraction = async ({
     selectedInquiry,
     eventType = 'user_message',
     actionDetails,
     conversationSnapshot,
+    messageId,
   }: {
     selectedInquiry: string;
     eventType: 'quick_reply' | 'user_message' | 'quick_action' | 'message_click';
     actionDetails?: any;
     conversationSnapshot?: ChatMessage[];
+    messageId?: string;
   }) => {
-    // If explicitly disabled in admin settings, do not notify
     if (chatbotConfig?.notifyAdminOnInquiry === false) {
       return;
     }
 
-    const now = new Date();
-    const formattedDateTime = now.toLocaleString('en-US', {
+    const formattedDateTime = new Date().toLocaleString('en-US', {
       weekday: 'short',
       year: 'numeric',
       month: 'short',
@@ -353,23 +362,15 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
       userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Unknown',
     };
 
-    // Show temporary feedback toast in chatbot header/banner
-    const firstRecipient = adminTarget.split(/[,;]+/)[0].trim();
-    setNotificationToast({
-      show: true,
-      text: `Alert emailed to admin (${firstRecipient})`,
-    });
-    setTimeout(() => {
-      setNotificationToast(null);
-    }, 4500);
-
     try {
-      // 1. Dispatch to server endpoint /api/chatbot/notify-admin
-      fetch('/api/chatbot/notify-admin', {
+      const res = await fetch('/api/chatbot/notify-admin', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          conversationId,
+          visitorId,
+          messageId,
           selectedInquiry,
           eventType,
           timestamp: formattedDateTime,
@@ -382,7 +383,16 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
           actionDetails,
           sessionInfo,
         }),
-      }).catch((err) => console.warn('Background admin email notification failed:', err));
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        const firstRecipient = adminTarget.split(/[,;]+/)[0].trim();
+        if (data.deliveryStatus === 'sent') {
+          showTimedToast(`Alert emailed to admin (${firstRecipient})`);
+        } else {
+          showTimedToast('Inquiry flagged for support desk');
+        }
+      }
     } catch (err) {
       console.warn('Error recording admin email notification:', err);
     }
@@ -430,7 +440,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     if (!text || isLoading || isSubmittingRef.current) return;
 
     isSubmittingRef.current = true;
-    const userMessageId = `user-${Date.now()}`;
+    const userMessageId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const userMessage: ChatMessage = {
       id: userMessageId,
       role: 'user',
@@ -446,7 +456,7 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
 
     let messagePostedSuccessfully = false;
 
-    // 1. Immediately persist visitor message to server real-time chat store with retry
+    // 1. Persist visitor message to server database before reporting "Sent"
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const postRes = await fetch('/api/chatbot/message', {
@@ -470,15 +480,19 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
             },
           }),
         });
-        if (postRes.ok) {
+        const postJson = await postRes.json().catch(() => null);
+        if (postRes.ok && postJson?.success) {
           messagePostedSuccessfully = true;
           setMessages((prev) =>
             prev.map((m) => (m.id === userMessageId ? { ...m, status: 'sent' } : m))
           );
+          if (postJson.adminAlert?.deliveryStatus === 'sent') {
+            showTimedToast('Message saved & alert sent to support desk');
+          }
           break;
         }
       } catch (postErr) {
-        if (attempt === 2) console.warn('Could not post chat message after 3 attempts:', postErr);
+        if (attempt === 2) console.warn('Could not persist chat message after 3 attempts:', postErr);
         await new Promise((resolve) => setTimeout(resolve, 400));
       }
     }
@@ -487,19 +501,13 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
       setMessages((prev) =>
         prev.map((m) => (m.id === userMessageId ? { ...m, status: 'failed' } : m))
       );
-    }
-
-    // 2. Automatically send notification email to administrator for special interaction events
-    if (sourceType !== 'user_message') {
-      notifyAdminOfInteraction({
-        selectedInquiry: text,
-        eventType: sourceType,
-        conversationSnapshot: newMessages,
-      });
+      setIsLoading(false);
+      isSubmittingRef.current = false;
+      return;
     }
 
     try {
-      // Build request payload for backend endpoint
+      // 2. Request Gemini response (server persists assistant reply directly when conversationId/visitorId match)
       const response = await fetch('/api/gemini/chat', {
         method: 'POST',
         credentials: 'include',
@@ -507,6 +515,8 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          conversationId,
+          visitorId,
           messages: newMessages.map((m) => ({
             role: m.role,
             content: m.content,
@@ -522,66 +532,42 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
         }),
       });
 
-      if (!response.ok) {
-        throw new Error(`HTTP error ${response.status}`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.error || `HTTP error ${response.status}`);
       }
 
-      const data = await response.json();
-      const replyText = data.reply || "I'm here to help with your vector and digitizing requirements. Would you like to get a quote or speak with our team?";
+      const replyText = data.reply;
+      const persistedAssistant = data.assistantMessage;
 
       const assistantMessage: ChatMessage = {
-        id: `assistant-${Date.now()}`,
+        id: persistedAssistant?.id || `assistant-${Date.now()}`,
         role: 'assistant',
-        content: replyText,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        suggestedAction: data.suggestedAction,
+        content: persistedAssistant?.content || replyText,
+        timestamp:
+          persistedAssistant?.timestamp ||
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        suggestedAction: persistedAssistant?.suggestedAction || data.suggestedAction,
       };
 
-      setMessages((prev) => [...prev, assistantMessage]);
-
-      // Record assistant answer on server
-      fetch('/api/chatbot/message', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          conversationId,
-          visitorId,
-          message: replyText,
-          role: 'assistant',
-          type: 'assistant_reply',
-          suggestedAction: data.suggestedAction,
-        }),
-      }).catch(() => {});
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === assistantMessage.id)) return prev;
+        return [...prev, assistantMessage];
+      });
     } catch (err) {
-      console.warn('Chat request failed, using intelligent client response:', err);
-      // Client-side fallback if network or endpoint fails
-      const fallbackReply = generateClientFallback(text, chatbotConfig);
+      console.warn('AI chat endpoint unavailable:', err);
+      const supportEmail = chatbotConfig.supportEmail || settings.contact.email || 'graphicspunching264@gmail.com';
+      const supportPhone = chatbotConfig.supportPhone || settings.contact.phone || '+1 (607) 205-0030';
       setMessages((prev) => [
         ...prev,
         {
-          id: `assistant-${Date.now()}`,
+          id: `notice-${Date.now()}`,
           role: 'assistant',
-          content: fallbackReply.content,
+          content: `Your message has been delivered to our support team, but automated AI replies are temporarily unavailable. A specialist will reply here shortly, or you can reach us directly at **${supportEmail}** / **${supportPhone}**.`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          suggestedAction: fallbackReply.suggestedAction,
+          suggestedAction: { type: 'quote', label: '⚡ Request Instant Quote' },
         },
       ]);
-
-      // Record fallback answer on server
-      fetch('/api/chatbot/message', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          conversationId,
-          visitorId,
-          message: fallbackReply.content,
-          role: 'assistant',
-          type: 'assistant_reply',
-          suggestedAction: fallbackReply.suggestedAction,
-        }),
-      }).catch(() => {});
     } finally {
       setIsLoading(false);
       isSubmittingRef.current = false;
@@ -592,121 +578,74 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     handleSendMessage(prompt, 'quick_reply');
   };
 
-  const handleMessageClick = (msg: ChatMessage) => {
+  const handleMessageClick = async (msg: ChatMessage) => {
     const text = `[Topic Inquiry] "${msg.content.slice(0, 150)}" [${msg.role}]`;
-    fetch('/api/chatbot/message', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        conversationId,
-        visitorId,
-        visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
-        message: text,
-        role: 'user',
-        type: 'message_click',
-      }),
-    }).catch(() => {});
-
-    notifyAdminOfInteraction({
-      selectedInquiry: text,
-      eventType: 'message_click',
-      conversationSnapshot: messages,
-    });
+    const msgId = `click-${Date.now()}`;
+    try {
+      await fetch('/api/chatbot/message', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: msgId,
+          conversationId,
+          visitorId,
+          visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
+          message: text,
+          role: 'user',
+          type: 'message_click',
+        }),
+      });
+    } catch {}
   };
 
-  const handleHeaderQuoteClick = () => {
+  const handleHeaderQuoteClick = async () => {
     const text = '⚡ Requested Instant Quote via Header Shortcut';
-    fetch('/api/chatbot/message', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        conversationId,
-        visitorId,
-        visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
-        message: text,
-        role: 'user',
-        type: 'quick_action',
-      }),
-    }).catch(() => {});
-
-    notifyAdminOfInteraction({
-      selectedInquiry: text,
-      eventType: 'quick_action',
-      actionDetails: { type: 'quote', source: 'header' },
-      conversationSnapshot: messages,
-    });
+    const msgId = `quote-${Date.now()}`;
+    try {
+      await fetch('/api/chatbot/message', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: msgId,
+          conversationId,
+          visitorId,
+          visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
+          message: text,
+          role: 'user',
+          type: 'quick_action',
+        }),
+      });
+    } catch {}
     if (onOpenQuoteModal) onOpenQuoteModal('vector-artwork', 'simple-vector');
   };
 
-  const generateClientFallback = (query: string, config: any): { content: string; suggestedAction?: any } => {
-    const q = query.toLowerCase();
-    if (q.includes('price') || q.includes('cost') || q.includes('rate') || q.includes('quote')) {
-      return {
-        content: `**Graphics Punching Flat-Rate Pricing**:
-• **Vector Art Redraws**: Simple ($10) | Medium ($15) | Complex ($25-$35)
-• **Embroidery Digitizing**: Left Chest/Cap ($15 flat) | Midsize ($25) | Jacket Back ($35-$50)
-• **Screen Print Separations**: Spot Color ($15) | Simulated Process/CMYK ($25-$35)
-• **Free Revisions** included on all orders!`,
-        suggestedAction: { type: 'quote', label: '⚡ Request Instant Quote' },
-      };
-    }
-    if (q.includes('format') || q.includes('dst') || q.includes('pes') || q.includes('vector')) {
-      return {
-        content: `We deliver all universal commercial production files:
-• **Embroidery**: Tajima .DST, Brother .PES, Melco .EXP, Barudan .DSB, Wilcom .EMB + PDF Color Worksheet.
-• **Vector Redraws**: Adobe Illustrator .AI, .EPS, .SVG, Print PDF, and 300 DPI Transparent PNG.`,
-        suggestedAction: { type: 'quote', label: '📁 Submit Files' },
-      };
-    }
-    if (q.includes('turnaround') || q.includes('rush') || q.includes('delivery') || q.includes('hours')) {
-      return {
-        content: `**Speed & Reliability**:
-• **Standard Turnaround**: 12 to 24 Hours.
-• **Rush Priority**: 4 to 8 Hours available on request.
-• **Order Intake**: 24/7 digital desk active worldwide.`,
-        suggestedAction: { type: 'quote', label: '🚀 Start Rush Order' },
-      };
-    }
-    return {
-      content: `Thank you for reaching out! At Graphics Punching, we provide manual vector conversions ($10-$15), machine-tested embroidery digitizing ($15 flat), custom patches, and screen printing separations.
-Feel free to ask about our file formats, turnarounds, or request a quick estimate!`,
-      suggestedAction: { type: 'quote', label: '⚡ Get Instant Quote' },
-    };
-  };
-
-  const handleActionClick = (action: { type: string; label: string; url?: string }) => {
+  const handleActionClick = async (action: { type: string; label: string; url?: string }) => {
     const actionText = `⚡ Selected Action: ${action.label} (${action.type})`;
 
-    // Persist to server as a user interaction message
-    fetch('/api/chatbot/message', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        conversationId,
-        visitorId,
-        visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
-        message: actionText,
-        role: 'user',
-        type: 'quick_action',
-        sessionInfo: {
+    // Persist to server as a user interaction message (server triggers single deduplicated admin alert)
+    try {
+      await fetch('/api/chatbot/message', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
           conversationId,
           visitorId,
-          url: window.location.href,
-          platform: typeof navigator !== 'undefined' ? navigator.platform : 'Web',
-        },
-      }),
-    }).catch(() => {});
-
-    // Notify administrator immediately of clicked quick action button
-    notifyAdminOfInteraction({
-      selectedInquiry: actionText,
-      eventType: 'quick_action',
-      actionDetails: action,
-      conversationSnapshot: messages,
-    });
+          visitorName: `Visitor #${visitorId.slice(-4).toUpperCase()}`,
+          message: actionText,
+          role: 'user',
+          type: 'quick_action',
+          sessionInfo: {
+            conversationId,
+            visitorId,
+            url: window.location.href,
+            platform: typeof navigator !== 'undefined' ? navigator.platform : 'Web',
+          },
+        }),
+      });
+    } catch {}
 
     if (action.type === 'quote') {
       if (onOpenQuoteModal) {
@@ -783,6 +722,11 @@ Feel free to ask about our file formats, turnarounds, or request a quick estimat
       );
     });
   };
+
+  // Don't render anything if the chatbot is disabled in Management Portal
+  if (!chatbotConfig || chatbotConfig.enabled === false) {
+    return null;
+  }
 
   return (
     <div

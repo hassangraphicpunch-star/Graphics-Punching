@@ -22,98 +22,98 @@ export const ROUTE_METADATA_MAP: Record<string, RouteMetadata> = {
     title: 'Wholesale Production Services | Embroidery Digitizing & Vector Art - Graphics Punching',
     description: 'Explore commercial embroidery digitizing, master vector separations, and simulated process screen printing art preparation with 2-4h rush options and free revisions.',
     keywords: 'embroidery services, vector conversion service, screen print separations, commercial digitizing, rush digitizing',
-    canonicalPath: '/#/services',
+    canonicalPath: '/services',
     ogType: 'website',
   },
   pricing: {
     title: 'Pricing & Turnaround Rates | Graphics Punching',
     description: 'Transparent flat-rate wholesale pricing for simple to complex vector redraws ($15-$45) and machine-tested embroidery digitizing ($20-$50). Volume discounts available.',
     keywords: 'embroidery digitizing pricing, vector artwork pricing, screen print artwork cost, commercial digitizing rates',
-    canonicalPath: '/#/pricing',
+    canonicalPath: '/pricing',
     ogType: 'website',
   },
   portfolio: {
     title: 'Production Portfolio Gallery | Graphics Punching',
     description: 'Browse our complete commercial portfolio: authentic embroidery sewouts, manual vector logo redraws, and multi-color screen printing apparel separations.',
     keywords: 'embroidery portfolio, vector redraw examples, screen printing proofs, machine sewout samples',
-    canonicalPath: '/#/portfolio',
+    canonicalPath: '/portfolio',
     ogType: 'website',
   },
   'vector-files': {
     title: 'Vector Artwork & Redraw Portfolio | Graphics Punching',
     description: 'High-resolution vector redraws, simulated process color separations, CMYK halftones, and vinyl cut-ready master vector files in AI, EPS, PDF, and SVG formats.',
     keywords: 'vector redraw portfolio, screen print separations portfolio, CMYK color separation, AI EPS vector conversion',
-    canonicalPath: '/#/vector-files',
+    canonicalPath: '/vector-files',
     ogType: 'website',
   },
   'embroidery-files': {
     title: 'Embroidery Digitizing & Sewout Portfolio | Graphics Punching',
     description: 'Machine-calibrated embroidery digitizing portfolio with actual sewouts, precise push-pull compensation, 3D puff cap setups, and custom jacket back patches.',
     keywords: 'embroidery digitizing portfolio, DST sewout samples, 3D puff embroidery, cap digitizing, jacket back embroidery',
-    canonicalPath: '/#/embroidery-files',
+    canonicalPath: '/embroidery-files',
     ogType: 'website',
   },
   'screen-printing-files': {
     title: 'Screen Printing Artwork & Separations | Graphics Punching',
     description: 'Simulated process separations, spot color index separations, and apparel mockup production files ready for automatic and manual screen printing presses.',
     keywords: 'screen printing separations, spot color index, simulated process, apparel mockups',
-    canonicalPath: '/#/screen-printing-files',
+    canonicalPath: '/screen-printing-files',
     ogType: 'website',
   },
   'patch-files': {
     title: 'Custom Patch Files & Sewout Portfolio | Graphics Punching',
     description: 'Factory-calibrated digital embroidery patch files, woven micro-thread files, 3D molded PVC rubber patches, and real patch mockups in Tajima DST, PES, and EMB.',
     keywords: 'patch files portfolio, embroidered patch samples, PVC rubber patches, custom patch digitizing, patch mockups, DST files',
-    canonicalPath: '/#/patch-files',
+    canonicalPath: '/patch-files',
     ogType: 'website',
   },
   'patch-design': {
     title: 'Custom Patch Design & Digitizing | Embroidered, Woven & PVC Patches - Graphics Punching',
     description: 'Factory-tested custom patch digitizing, merrowed borders, laser-cut edges, and iron-on/velcro backing files in Tajima DST, PES, and EMB with 4-8h turnaround.',
     keywords: 'custom patch design, patch digitizing, embroidered patch files, woven patches, merrowed border, velcro patch, DST patch digitizing',
-    canonicalPath: '/#/patch-design',
+    canonicalPath: '/patch-design',
     ogType: 'website',
   },
   about: {
     title: 'About Us | Professional Digitizing & Vector Studio - Graphics Punching',
     description: 'Learn about Graphics Punching: master vector artists and machine embroidery digitizers delivering retail-ready digital assets to apparel decorators worldwide.',
     keywords: 'about Graphics Punching, embroidery digitizing company, vector artwork studio, apparel decorators partner',
-    canonicalPath: '/#/about',
+    canonicalPath: '/about',
     ogType: 'website',
   },
   'how-it-works': {
     title: 'How It Works | 4-Step Precision Workflow - Graphics Punching',
     description: 'See how our streamlined production process works from artwork submission and master digitization to rigorous machine testing and instant multi-format delivery.',
     keywords: 'digitizing process, vector conversion workflow, how Graphics Punching works, embroidery ordering steps',
-    canonicalPath: '/#/how-it-works',
+    canonicalPath: '/how-it-works',
     ogType: 'website',
   },
   testimonials: {
     title: 'Client Reviews & Shop Testimonials | Graphics Punching',
     description: 'Read reviews from screen printers, embroidery shops, and apparel brands who trust Graphics Punching for reliable production files and same-day rush turnarounds.',
     keywords: 'Graphics Punching reviews, digitizing testimonials, screen printer recommendations, embroidery shop reviews',
-    canonicalPath: '/#/testimonials',
+    canonicalPath: '/testimonials',
     ogType: 'website',
   },
   faq: {
     title: 'Frequently Asked Questions (FAQ) | Graphics Punching',
     description: 'Got questions about stitch formats (DST, PES, EMB), vector file types, rush turnarounds, machine testing, or revision policies? Find answers in our FAQ.',
     keywords: 'embroidery digitizing FAQ, vector artwork questions, DST file formats, turnarounds and revisions',
-    canonicalPath: '/#/faq',
+    canonicalPath: '/faq',
     ogType: 'website',
   },
   contact: {
     title: 'Contact & Free Quote Request | Graphics Punching',
     description: 'Get in touch with our production team for immediate custom quotes, urgent rush projects, or wholesale account inquiries. Response within 1-2 hours.',
     keywords: 'contact Graphics Punching, quote request, rush digitizing order, email support',
-    canonicalPath: '/#/contact',
+    canonicalPath: '/contact',
     ogType: 'website',
   },
   admin: {
     title: 'Admin Command Portal | Website Settings & Email System - Graphics Punching',
     description: 'Administrator control panel for real-time website settings management, dynamic CMS, portfolio catalog editing, and AI email assistance.',
     keywords: 'admin portal, website management, email chatbot, cms settings',
-    canonicalPath: '/#/admin',
+    canonicalPath: '/admin',
     ogType: 'website',
   },
 };
@@ -138,7 +138,7 @@ function setLinkTag(rel: string, href: string): void {
   let element = document.querySelector(`link[rel="${rel}"]`) as HTMLLinkElement | null;
   if (!element) {
     element = document.createElement('link');
-    element.setAttribute(rel, rel);
+    element.setAttribute('rel', rel);
     document.head.appendChild(element);
   }
   element.setAttribute('href', href);
@@ -174,7 +174,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     const finalTitle = title || baseTitle;
     const finalDescription = description || baseDescription;
     const finalKeywords = keywords || baseKeywords || 'embroidery digitizing, vector artwork, screen printing';
-    const finalPath = canonicalPath || config.canonicalPath || (page === 'home' ? '/' : `/#/${page}`);
+    const finalPath = canonicalPath || config.canonicalPath || (page === 'home' ? '/' : `/${page}`);
 
     const PRIMARY_DOMAIN = 'https://www.graphicspunching.com';
     const cleanPath = finalPath.replace(/^#\/?/, '').replace(/^\/+/, '');
@@ -187,7 +187,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     // 2. Standard Meta Tags
     setMetaTag('name', 'description', finalDescription);
     setMetaTag('name', 'keywords', finalKeywords);
-    setMetaTag('name', 'robots', 'index, follow');
+    setMetaTag('name', 'robots', page === 'admin' ? 'noindex, nofollow' : 'index, follow');
 
     // 3. Canonical Link Tag
     setLinkTag('canonical', canonicalUrl);

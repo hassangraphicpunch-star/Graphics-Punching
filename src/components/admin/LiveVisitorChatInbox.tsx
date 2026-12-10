@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { ChatConversation, ChatMessageItem } from '../../types/chat';
 import { useWebsiteSettings } from '../../context/AdminSettingsContext';
-import { getAdminAuthHeaders, DEFAULT_AUTH_HASH } from '../../utils/security';
+import { getAdminAuthHeaders } from '../../utils/security';
 
 interface LiveVisitorChatInboxProps {
   onComposeTo?: (email: string, name: string) => void;
@@ -61,6 +61,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
   const [lastNotification, setLastNotification] = useState<{ title: string; text: string } | null>(null);
 
   const [replyError, setReplyError] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const playedMessageIdsRef = useRef<Set<string>>(new Set());
@@ -78,7 +79,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
     try {
       const authHeaders = getAdminAuthHeaders();
       const res = await fetch(
-        `/api/chatbot/conversations?_t=${Date.now()}&auth=${encodeURIComponent(DEFAULT_AUTH_HASH)}`,
+        `/api/chatbot/conversations?_t=${Date.now()}`,
         {
           credentials: 'include',
           cache: 'no-store',
@@ -89,6 +90,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
         }
       );
       if (res.ok) {
+        setFetchError(null);
         const data = await res.json();
         if (data.success && Array.isArray(data.conversations)) {
           // Index existing message IDs to ensure old messages are never chimed
@@ -127,9 +129,15 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
             return currentSelected;
           });
         }
+      } else {
+        const errBody = await res.json().catch(() => null);
+        setFetchError(
+          errBody?.error || `Failed to load inbox conversations (HTTP ${res.status}).`
+        );
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn('Error fetching chat conversations:', err);
+      setFetchError(err?.message || 'Unable to reach conversation inbox API.');
     } finally {
       if (!isBackground) {
         setIsLoading(false);
@@ -412,7 +420,9 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
   });
 
   const totalUnreadCount = conversations.reduce((acc, c) => acc + (c.unreadForAdmin || 0), 0);
-  const activeConversationsCount = conversations.filter((c) => c.status === 'active').length;
+  const activeConversationsCount = conversations.filter(
+    (c) => c.status === 'open' || c.status === 'in_progress' || c.status === 'active'
+  ).length;
 
   const quickCannedReplies = [
     '⚡ Standard turnaround is 12-24 hours. Rush 4-8 hours available upon request.',
@@ -499,6 +509,11 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
                 <span className="text-emerald-400">SSE Stream Active</span>
               </>
+            ) : sseStatus === 'polling' ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                <span className="text-emerald-400">Live Polling Sync</span>
+              </>
             ) : sseStatus === 'connecting' ? (
               <>
                 <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
@@ -507,7 +522,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
             ) : (
               <>
                 <span className="w-2 h-2 rounded-full bg-red-400" />
-                <span className="text-red-400">SSE Stream Error</span>
+                <span className="text-red-400">Sync Interrupted</span>
               </>
             )}
           </p>
@@ -575,26 +590,42 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
 
             {/* Real-time Connection Status Indicator */}
             <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-xs font-bold">
-              <span className={`w-2.5 h-2.5 rounded-full ${
-                sseStatus === 'connected' ? 'bg-emerald-400 animate-pulse' :
-                sseStatus === 'connecting' ? 'bg-amber-400 animate-spin' :
-                'bg-red-400'
-              }`} />
-              <span className={
-                sseStatus === 'connected' ? 'text-emerald-400' :
-                sseStatus === 'connecting' ? 'text-amber-400' :
-                'text-red-400'
-              }>
-                {sseStatus === 'connected' ? 'Connected' : sseStatus === 'connecting' ? 'Reconnecting...' : 'Offline'}
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  sseStatus === 'connected'
+                    ? 'bg-emerald-400 animate-pulse'
+                    : sseStatus === 'polling'
+                    ? 'bg-emerald-400'
+                    : sseStatus === 'connecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-red-400'
+                }`}
+              />
+              <span
+                className={
+                  sseStatus === 'connected' || sseStatus === 'polling'
+                    ? 'text-emerald-400'
+                    : sseStatus === 'connecting'
+                    ? 'text-amber-400'
+                    : 'text-red-400'
+                }
+              >
+                {sseStatus === 'connected'
+                  ? 'Connected'
+                  : sseStatus === 'polling'
+                  ? 'Live Polling'
+                  : sseStatus === 'connecting'
+                  ? 'Connecting...'
+                  : 'Offline'}
               </span>
-              {sseStatus !== 'connected' && (
+              {(sseStatus === 'error' || sseStatus === 'polling') && (
                 <button
                   type="button"
                   onClick={() => reconnectSse()}
                   className="ml-1 text-[10px] text-zinc-400 hover:text-white underline cursor-pointer"
                   title="Reconnect real-time stream"
                 >
-                  Reconnect
+                  {sseStatus === 'polling' ? 'Retry Stream' : 'Reconnect'}
                 </button>
               )}
             </div>
@@ -609,6 +640,22 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
             </button>
           </div>
         </div>
+
+        {fetchError && (
+          <div className="px-4 py-2.5 bg-red-950/60 border-b border-red-800/70 text-red-300 text-xs flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{fetchError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchConversations(false)}
+              className="text-xs underline font-bold text-white cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* 2-Column Interface: Sidebar + Transcript */}
         <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[620px]">
@@ -701,7 +748,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
                         >
                           <User className="w-4 h-4" />
                         </div>
-                        {conv.status === 'active' && (
+                        {(conv.status === 'open' || conv.status === 'in_progress' || conv.status === 'active') && (
                           <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-zinc-950 absolute -bottom-0.5 -right-0.5" />
                         )}
                       </div>

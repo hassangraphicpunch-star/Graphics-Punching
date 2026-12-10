@@ -235,7 +235,7 @@ export const EmbroideryFilesPage: React.FC<EmbroideryFilesPageProps> = ({ onOpen
               onClick={() => onOpenQuoteModal('embroidery', 'simple-embroidery')}
               className="bg-[#FFC400] hover:bg-[#ffcd1a] text-black font-extrabold text-xs uppercase px-7 py-3.5 rounded-xl shadow-lg transition-all cursor-pointer flex items-center gap-2"
             >
-              <span>Get Digitizing Quote ($10–$25)</span>
+              <span>Get Digitizing Quote ($15–$40)</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
@@ -249,7 +249,7 @@ export const EmbroideryFilesPage: React.FC<EmbroideryFilesPageProps> = ({ onOpen
         images={lightboxImages}
         currentIndex={lightboxIndex}
         onIndexChange={setLightboxIndex}
-        onOpenQuote={(title) => onOpenQuoteModal('embroidery', '', title)}
+        onOpenQuoteForProject={(title) => onOpenQuoteModal('embroidery', '', title)}
       />
 
       {/* Project Details Modal */}

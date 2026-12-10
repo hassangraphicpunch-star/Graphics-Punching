@@ -202,9 +202,33 @@ export const AdminPortal: React.FC = () => {
               </div>
 
               <div className="text-[11px] flex items-center gap-1.5 border-l border-zinc-800 pl-3">
-                <span className={`w-2 h-2 rounded-full ${sseStatus === 'connected' ? 'bg-emerald-400 animate-ping' : sseStatus === 'connecting' ? 'bg-amber-400 animate-pulse' : 'bg-red-400'}`} />
-                <span className={sseStatus === 'connected' ? 'text-emerald-400 font-semibold' : sseStatus === 'connecting' ? 'text-amber-400' : 'text-red-400'}>
-                  {sseStatus === 'connected' ? 'SSE Stream Active' : sseStatus === 'connecting' ? 'SSE Connecting...' : 'SSE Stream Error'}
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    sseStatus === 'connected'
+                      ? 'bg-emerald-400 animate-ping'
+                      : sseStatus === 'polling'
+                      ? 'bg-emerald-400'
+                      : sseStatus === 'connecting'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-red-400'
+                  }`}
+                />
+                <span
+                  className={
+                    sseStatus === 'connected' || sseStatus === 'polling'
+                      ? 'text-emerald-400 font-semibold'
+                      : sseStatus === 'connecting'
+                      ? 'text-amber-400'
+                      : 'text-red-400'
+                  }
+                >
+                  {sseStatus === 'connected'
+                    ? 'SSE Stream Active'
+                    : sseStatus === 'polling'
+                    ? 'Live Sync Polling Active'
+                    : sseStatus === 'connecting'
+                    ? 'SSE Connecting...'
+                    : 'SSE Stream Error'}
                 </span>
               </div>
             </div>
@@ -319,13 +343,13 @@ export const AdminPortal: React.FC = () => {
             </div>
           )}
 
-          {/* Real-Time Disconnect Alert Banner */}
-          {sseStatus !== 'connected' && (
+          {/* Real-Time Disconnect Alert Banner (Only when stream/sync actually fails) */}
+          {sseStatus === 'error' && (
             <div className="p-3 rounded-2xl bg-red-950/40 border border-red-500/50 text-xs text-white font-bold flex items-center justify-between gap-3 shadow-lg">
               <div className="flex items-center gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 animate-pulse" />
                 <span>
-                  <strong>Real-time event stream interrupted:</strong> {sseError || 'Attempting to reconnect...'}
+                  <strong>Real-time event stream interrupted:</strong> {sseError || 'Connection lost. Using background sync or retry stream.'}
                 </span>
               </div>
               <button
@@ -333,7 +357,7 @@ export const AdminPortal: React.FC = () => {
                 onClick={reconnectSse}
                 className="px-3 py-1 rounded-xl bg-red-600 hover:bg-red-500 text-white font-black text-[11px] uppercase tracking-wider shrink-0 cursor-pointer flex items-center gap-1"
               >
-                <RefreshCw className="w-3 h-3 animate-spin" />
+                <RefreshCw className="w-3 h-3" />
                 <span>Reconnect Now</span>
               </button>
             </div>

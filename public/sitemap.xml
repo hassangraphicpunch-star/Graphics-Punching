@@ -1,8 +1,45 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-
   <url>
     <loc>https://www.graphicspunching.com/</loc>
   </url>
-
+  <url>
+    <loc>https://www.graphicspunching.com/services</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/pricing</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/portfolio</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/vector-files</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/embroidery-files</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/screen-printing-files</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/patch-files</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/patch-design</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/about</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/how-it-works</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/testimonials</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/faq</loc>
+  </url>
+  <url>
+    <loc>https://www.graphicspunching.com/contact</loc>
+  </url>
 </urlset>

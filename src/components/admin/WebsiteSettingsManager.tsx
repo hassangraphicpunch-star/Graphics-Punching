@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import { useWebsiteSettings } from '../../context/AdminSettingsContext';
 import { EditablePortfolioItem, NavigationMenuItem } from '../../types/admin';
+import { getAdminAuthHeaders } from '../../utils/security';
 
 export const WebsiteSettingsManager: React.FC = () => {
   const {
@@ -58,6 +59,7 @@ export const WebsiteSettingsManager: React.FC = () => {
     publishError,
     publishToLive,
     syncFromServer,
+    authStatus,
     changeAdminPassword,
     updateBranding,
     updateHomepage,
@@ -112,6 +114,7 @@ export const WebsiteSettingsManager: React.FC = () => {
     type: null,
     message: '',
   });
+  const [pwdUpdating, setPwdUpdating] = useState(false);
 
   // Saved Toast state
   const [showSaveToast, setShowSaveToast] = useState(false);
@@ -168,7 +171,10 @@ export const WebsiteSettingsManager: React.FC = () => {
       const res = await fetch('/api/chatbot/notify-admin', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
         body: JSON.stringify({
           selectedInquiry: 'What are your digitizing turnaround times & rates? (Sample Administrator Pipeline Verification)',
           eventType: 'quick_reply',
@@ -2235,7 +2241,7 @@ export const WebsiteSettingsManager: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                    <span>Authoritative State Store: <strong>data/published_site_data.json</strong></span>
+                    <span>Authoritative State Store: <strong>Supabase PostgreSQL / Server Ledger</strong></span>
                   </div>
                 </div>
               </div>
@@ -2310,14 +2316,18 @@ export const WebsiteSettingsManager: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (
                         confirm(
                           'Are you sure you want to reset all website settings and portfolio items to factory defaults?'
                         )
                       ) {
-                        resetToDefaults();
-                        triggerSaveNotification('Reset to factory defaults successfully!');
+                        try {
+                          await resetToDefaults();
+                          triggerSaveNotification('Reset to factory defaults successfully!');
+                        } catch (err: any) {
+                          alert(err?.message || 'Failed to reset factory defaults.');
+                        }
                       }
                     }}
                     className="px-4 py-2.5 bg-red-600/80 hover:bg-red-600 text-white font-bold text-xs uppercase rounded-xl flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
@@ -2339,7 +2349,7 @@ export const WebsiteSettingsManager: React.FC = () => {
                   <span>Admin Security &amp; Password Management</span>
                 </h3>
                 <p className="text-xs text-zinc-400 mt-1">
-                  Manage administrator access credentials. Passwords are cryptographically hashed using SHA-256 and never visible to visitors or stored in plain text.
+                  Manage administrator access credentials. Passwords are cryptographically hashed using server-side scrypt and protected with signed HttpOnly sessions.
                 </p>
               </div>
 
@@ -2350,129 +2360,148 @@ export const WebsiteSettingsManager: React.FC = () => {
                     Change Administrator Password
                   </h4>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Enter your current password followed by your new password to update administrative access credentials.
+                    {authStatus.envManaged
+                      ? 'Password authentication is currently managed by the ADMIN_PASSWORD environment variable in your deployment settings.'
+                      : 'Enter your current password followed by your new password (minimum 8 characters) to update administrative access credentials.'}
                   </p>
                 </div>
 
-                {pwdStatus.message && (
-                  <div
-                    className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
-                      pwdStatus.type === 'success'
-                        ? 'bg-emerald-950/40 border-emerald-800 text-emerald-300'
-                        : 'bg-red-950/40 border-red-800 text-red-300'
-                    }`}
-                  >
-                    {pwdStatus.type === 'success' ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                {authStatus.envManaged ? (
+                  <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-zinc-300 space-y-1">
+                    <p className="font-bold text-[#FFC400]">Environment-Managed Credentials Active</p>
+                    <p>
+                      To rotate the administrator password, update <code className="text-white">ADMIN_PASSWORD</code> in your hosting environment variables and redeploy.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {pwdStatus.message && (
+                      <div
+                        className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+                          pwdStatus.type === 'success'
+                            ? 'bg-emerald-950/40 border-emerald-800 text-emerald-300'
+                            : 'bg-red-950/40 border-red-800 text-red-300'
+                        }`}
+                      >
+                        {pwdStatus.type === 'success' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                        )}
+                        <span>{pwdStatus.message}</span>
+                      </div>
                     )}
-                    <span>{pwdStatus.message}</span>
-                  </div>
-                )}
 
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!pwdCurrent || !pwdNew || !pwdConfirm) {
-                      setPwdStatus({
-                        type: 'error',
-                        message: 'Please fill in all password fields.',
-                      });
-                      return;
-                    }
-                    if (pwdNew !== pwdConfirm) {
-                      setPwdStatus({
-                        type: 'error',
-                        message: 'New password and confirmation do not match.',
-                      });
-                      return;
-                    }
-                    if (pwdNew.length < 6) {
-                      setPwdStatus({
-                        type: 'error',
-                        message: 'New password must be at least 6 characters long.',
-                      });
-                      return;
-                    }
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!pwdCurrent || !pwdNew || !pwdConfirm) {
+                          setPwdStatus({
+                            type: 'error',
+                            message: 'Please fill in all password fields.',
+                          });
+                          return;
+                        }
+                        if (pwdNew !== pwdConfirm) {
+                          setPwdStatus({
+                            type: 'error',
+                            message: 'New password and confirmation do not match.',
+                          });
+                          return;
+                        }
+                        if (pwdNew.trim().length < 8) {
+                          setPwdStatus({
+                            type: 'error',
+                            message: 'New password must be at least 8 characters long.',
+                          });
+                          return;
+                        }
 
-                    const res = changeAdminPassword(pwdCurrent, pwdNew);
-                    if (res.success) {
-                      setPwdStatus({
-                        type: 'success',
-                        message: res.message,
-                      });
-                      setPwdCurrent('');
-                      setPwdNew('');
-                      setPwdConfirm('');
-                      triggerSaveNotification('Admin password changed and encrypted successfully!');
-                    } else {
-                      setPwdStatus({
-                        type: 'error',
-                        message: res.message,
-                      });
-                    }
-                  }}
-                  className="space-y-4"
-                >
-                  <div>
-                    <label className="block text-xs font-bold uppercase text-zinc-400 mb-1.5">
-                      Current Password
-                    </label>
-                    <input
-                      type="password"
-                      value={pwdCurrent}
-                      onChange={(e) => {
-                        setPwdCurrent(e.target.value);
-                        setPwdStatus({ type: null, message: '' });
+                        setPwdUpdating(true);
+                        try {
+                          const res = await changeAdminPassword(pwdCurrent, pwdNew);
+                          if (res.success) {
+                            setPwdStatus({
+                              type: 'success',
+                              message: res.message,
+                            });
+                            setPwdCurrent('');
+                            setPwdNew('');
+                            setPwdConfirm('');
+                            triggerSaveNotification('Admin password changed and encrypted successfully!');
+                          } else {
+                            setPwdStatus({
+                              type: 'error',
+                              message: res.message,
+                            });
+                          }
+                        } finally {
+                          setPwdUpdating(false);
+                        }
                       }}
-                      placeholder="Enter current admin password"
-                      className="w-full bg-zinc-900 border border-zinc-800 focus:border-[#FFC400] text-white px-3.5 py-2.5 rounded-xl text-xs sm:text-sm focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold uppercase text-zinc-400 mb-1.5">
-                      New Password
-                    </label>
-                    <input
-                      type="password"
-                      value={pwdNew}
-                      onChange={(e) => {
-                        setPwdNew(e.target.value);
-                        setPwdStatus({ type: null, message: '' });
-                      }}
-                      placeholder="Minimum 6 characters"
-                      className="w-full bg-zinc-900 border border-zinc-800 focus:border-[#FFC400] text-white px-3.5 py-2.5 rounded-xl text-xs sm:text-sm focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold uppercase text-zinc-400 mb-1.5">
-                      Confirm New Password
-                    </label>
-                    <input
-                      type="password"
-                      value={pwdConfirm}
-                      onChange={(e) => {
-                        setPwdConfirm(e.target.value);
-                        setPwdStatus({ type: null, message: '' });
-                      }}
-                      placeholder="Repeat new password"
-                      className="w-full bg-zinc-900 border border-zinc-800 focus:border-[#FFC400] text-white px-3.5 py-2.5 rounded-xl text-xs sm:text-sm focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="pt-2">
-                    <button
-                      type="submit"
-                      className="px-5 py-2.5 bg-[#FFC400] hover:bg-[#ffcd1a] text-black font-extrabold text-xs uppercase tracking-wider rounded-xl transition-all shadow cursor-pointer flex items-center gap-2"
+                      className="space-y-4"
                     >
-                      <Lock className="w-3.5 h-3.5" />
-                      <span>Update &amp; Encrypt Password</span>
-                    </button>
-                  </div>
-                </form>
+                      <div>
+                        <label className="block text-xs font-bold uppercase text-zinc-400 mb-1.5">
+                          Current Password
+                        </label>
+                        <input
+                          type="password"
+                          value={pwdCurrent}
+                          onChange={(e) => {
+                            setPwdCurrent(e.target.value);
+                            setPwdStatus({ type: null, message: '' });
+                          }}
+                          placeholder="Enter current admin password"
+                          className="w-full bg-zinc-900 border border-zinc-800 focus:border-[#FFC400] text-white px-3.5 py-2.5 rounded-xl text-xs sm:text-sm focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold uppercase text-zinc-400 mb-1.5">
+                          New Password
+                        </label>
+                        <input
+                          type="password"
+                          value={pwdNew}
+                          onChange={(e) => {
+                            setPwdNew(e.target.value);
+                            setPwdStatus({ type: null, message: '' });
+                          }}
+                          placeholder="Minimum 8 characters"
+                          className="w-full bg-zinc-900 border border-zinc-800 focus:border-[#FFC400] text-white px-3.5 py-2.5 rounded-xl text-xs sm:text-sm focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold uppercase text-zinc-400 mb-1.5">
+                          Confirm New Password
+                        </label>
+                        <input
+                          type="password"
+                          value={pwdConfirm}
+                          onChange={(e) => {
+                            setPwdConfirm(e.target.value);
+                            setPwdStatus({ type: null, message: '' });
+                          }}
+                          placeholder="Repeat new password"
+                          className="w-full bg-zinc-900 border border-zinc-800 focus:border-[#FFC400] text-white px-3.5 py-2.5 rounded-xl text-xs sm:text-sm focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="pt-2">
+                        <button
+                          type="submit"
+                          disabled={pwdUpdating}
+                          className="px-5 py-2.5 bg-[#FFC400] hover:bg-[#ffcd1a] text-black font-extrabold text-xs uppercase tracking-wider rounded-xl transition-all shadow cursor-pointer flex items-center gap-2 disabled:opacity-50"
+                        >
+                          <Lock className="w-3.5 h-3.5" />
+                          <span>{pwdUpdating ? 'Updating...' : 'Update & Encrypt Password'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  </>
+                )}
               </div>
 
               {/* Encryption & Obfuscation Information */}
@@ -2482,9 +2511,9 @@ export const WebsiteSettingsManager: React.FC = () => {
                   <span>Security &amp; Privacy Shield Active</span>
                 </div>
                 <ul className="text-xs text-zinc-400 space-y-1.5 list-disc list-inside">
-                  <li>Passwords are hashed with cryptographic SHA-256 before verification.</li>
-                  <li>No raw or plain text passwords are visible to website visitors or stored in source code.</li>
-                  <li>Administrative sessions are locked by default until authorized with master credentials.</li>
+                  <li>Passwords are salted and hashed with server-side cryptographic scrypt before verification.</li>
+                  <li>All administrative APIs enforce signed, expiring session verification and strict origin controls.</li>
+                  <li>Administrative sessions lock automatically on logout or expiration.</li>
                 </ul>
               </div>
             </div>

@@ -249,7 +249,7 @@ export const ScreenPrintingFilesPage: React.FC<ScreenPrintingFilesPageProps> = (
         images={lightboxImages}
         currentIndex={lightboxIndex}
         onIndexChange={setLightboxIndex}
-        onOpenQuote={(title) => onOpenQuoteModal('screen-printing', '', title)}
+        onOpenQuoteForProject={(title) => onOpenQuoteModal('screen-printing', '', title)}
       />
 
       {/* Project Details Modal */}

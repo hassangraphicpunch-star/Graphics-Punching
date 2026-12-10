@@ -132,6 +132,7 @@ function MainAppContent() {
       'vector-files',
       'embroidery-files',
       'screen-printing-files',
+      'patch-files',
       'patch-design',
       'about',
       'how-it-works',

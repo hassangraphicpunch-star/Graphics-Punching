@@ -152,6 +152,7 @@ export interface EmailAttachment {
   name: string;
   size: number;
   type: string;
+  data?: string;
   dataUrl?: string;
   isSample?: boolean;
 }

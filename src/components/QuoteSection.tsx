@@ -334,11 +334,11 @@ export const QuoteSection: React.FC<QuoteSectionProps> = ({
         method: 'POST',
         body: emailPayload,
         headers: {
-          'Accept': 'application/json'
-        }
-      }).catch((e) => console.warn('FormSubmit external dispatch warning:', e));
+          Accept: 'application/json',
+        },
+      });
 
-      // Also record lead directly to local database for instant Admin Portal Lead visibility
+      // Also record lead directly to persistent backend API & SMTP desk
       const localLeadPromise = fetch('/api/leads/submit', {
         method: 'POST',
         credentials: 'include',
@@ -355,9 +355,28 @@ export const QuoteSection: React.FC<QuoteSectionProps> = ({
           estimateTotal: estimate.total,
           source: 'Interactive Quote Calculator',
         }),
-      }).catch((e) => console.warn('Local lead record warning:', e));
+      });
 
-      await Promise.allSettled([formSubmitPromise, localLeadPromise]);
+      const [formResult, localResult] = await Promise.allSettled([
+        formSubmitPromise,
+        localLeadPromise,
+      ]);
+
+      const formOk = formResult.status === 'fulfilled' && formResult.value.ok;
+      const localOk = localResult.status === 'fulfilled' && localResult.value.ok;
+
+      if (!formOk && !localOk) {
+        let serverError = 'We could not deliver your quote request right now. Please try again or use your email client below.';
+        if (localResult.status === 'fulfilled') {
+          try {
+            const errJson = await localResult.value.json();
+            if (errJson?.error) serverError = errJson.error;
+          } catch {}
+        }
+        setErrorMessage(serverError);
+        setIsSubmitting(false);
+        return;
+      }
 
       setIsSubmitting(false);
       setIsSubmitted(true);
@@ -368,15 +387,18 @@ export const QuoteSection: React.FC<QuoteSectionProps> = ({
           particleCount: 80,
           spread: 70,
           origin: { y: 0.6 },
-          colors: ['#FFC400', '#ffffff', '#000000']
+          colors: ['#FFC400', '#ffffff', '#000000'],
         });
-      } catch (err) {
+      } catch {
         // Ignore if confetti blocked
       }
-    } catch (error) {
-      console.warn('Network dispatch fallback:', error);
+    } catch (error: any) {
+      console.warn('Quote submission failed:', error);
       setIsSubmitting(false);
-      setIsSubmitted(true);
+      setErrorMessage(
+        error?.message ||
+          'Network error while submitting your quote request. Please try again or email us directly.'
+      );
     }
   };
 

@@ -25,7 +25,8 @@ import {
   FileImage,
 } from 'lucide-react';
 import { useWebsiteSettings } from '../../context/AdminSettingsContext';
-import { EmailAttachment, EmailLog } from '../../types/admin';
+import { EmailAttachment } from '../../types/admin';
+import { getAdminAuthHeaders } from '../../utils/security';
 
 interface EmailAssistantResponse {
   subject?: string;
@@ -42,7 +43,7 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
   onOpenLiveChat,
   unreadChatCount = 0,
 }) => {
-  const { settings, leads, addEmailLog, emailLogs } = useWebsiteSettings();
+  const { settings, leads, syncFromServer } = useWebsiteSettings();
 
   // Assistant & Chat State
   const [instruction, setInstruction] = useState('');
@@ -74,7 +75,8 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
     show: boolean;
     trackingId: string;
     recipient: string;
-  }>({ show: false, trackingId: '', recipient: '' });
+    deliveryStatus: 'sent' | 'queued';
+  }>({ show: false, trackingId: '', recipient: '', deliveryStatus: 'sent' });
   const [errorMessage, setErrorMessage] = useState('');
   const [subjectAlternatives, setSubjectAlternatives] = useState<string[]>([]);
   const [isGeneratingSubjects, setIsGeneratingSubjects] = useState(false);
@@ -163,7 +165,10 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
       const response = await fetch('/api/gemini/email-assistant', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
         body: JSON.stringify({
           action: actionType,
           instruction: promptToUse,
@@ -209,20 +214,14 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
       }
     } catch (err: any) {
       console.error('Error generating AI email:', err);
-      // Fallback local intelligent generator if offline
-      const fallbackDraft = `Hello ${recipientName || 'there'},\n\nThank you for choosing Graphics Punching. Regarding your project inquiry:\n\n${promptToUse}\n\nOur master vector artists and digitizers are ready to produce your machine-tested files with guaranteed 2-6 hour express turnaround.\n\nPlease reply directly to this email if you would like us to begin production right away.\n\nBest regards,\nProduction & Support Team\nGraphics Punching\nPhone: ${settings.contact.phone}\nEmail: ${settings.emailSettings.connectedEmail}`;
-
-      setBody(fallbackDraft);
-      if (!subject) {
-        setSubject(`Graphics Punching Project Update: ${recipientName || 'Valued Client'}`);
-      }
-
+      const msg = err?.message || 'AI Email Assistant is currently unavailable.';
+      setErrorMessage(msg);
       setAiHistory((prev) => [
         ...prev,
         {
-          id: `ai-${Date.now()}`,
+          id: `ai-err-${Date.now()}`,
           role: 'assistant',
-          text: `Draft generated (Local Fast Engine). You can edit details in the composer panel.`,
+          text: `⚠️ Could not generate AI draft: ${msg}. You can edit the message directly in the composer panel.`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
@@ -237,11 +236,15 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
   // Generate Subject Alternatives
   const handleGenerateSubjectAlternatives = async () => {
     setIsGeneratingSubjects(true);
+    setErrorMessage('');
     try {
       const response = await fetch('/api/gemini/email-assistant', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
         body: JSON.stringify({
           action: 'suggest_subjects',
           instruction: subject || body || 'Graphics Punching quote and file delivery',
@@ -249,41 +252,52 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
         }),
       });
       const resData = await response.json();
-      if (resData.success && resData.data?.subjects) {
+      if (response.ok && resData.success && Array.isArray(resData.data?.subjects)) {
         setSubjectAlternatives(resData.data.subjects);
       } else {
-        setSubjectAlternatives([
-          `⚡ Fast Turnaround: Your Graphics Punching Quote is Ready`,
-          `Production Master Files: Review Your Digitizing Proof`,
-          `Urgent Update: Next Steps for Your Custom Artwork Redraw`,
-          `Graphics Punching Express Dispatch & Order Confirmation`,
-          `Your Custom Embroidery Digitizing Worksheet is Attached`,
-        ]);
+        throw new Error(resData.error || 'Could not generate AI subject suggestions.');
       }
-    } catch {
-      setSubjectAlternatives([
-        `⚡ Fast Turnaround: Your Graphics Punching Quote is Ready`,
-        `Production Master Files: Review Your Digitizing Proof`,
-        `Urgent Update: Next Steps for Your Custom Artwork Redraw`,
-      ]);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Subject generator is temporarily unavailable.');
     } finally {
       setIsGeneratingSubjects(false);
     }
   };
 
-  // Handle File Attachments
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle File Attachments (read real file bytes as base64 data URLs)
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    const newAttachments: EmailAttachment[] = Array.from(files).map((f: File) => ({
-      id: `att-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      name: f.name,
-      size: f.size,
-      type: f.type || 'application/octet-stream',
-    }));
+    const loadedAttachments = await Promise.all(
+      Array.from(files).map(
+        (f: File) =>
+          new Promise<EmailAttachment>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              resolve({
+                id: `att-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                name: f.name,
+                size: f.size,
+                type: f.type || 'application/octet-stream',
+                data: typeof reader.result === 'string' ? reader.result : undefined,
+              });
+            };
+            reader.onerror = () => {
+              resolve({
+                id: `att-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                name: f.name,
+                size: f.size,
+                type: f.type || 'application/octet-stream',
+              });
+            };
+            reader.readAsDataURL(f);
+          })
+      )
+    );
 
-    setAttachments((prev) => [...prev, ...newAttachments]);
+    setAttachments((prev) => [...prev, ...loadedAttachments]);
+    e.target.value = '';
   };
 
   const removeAttachment = (id: string) => {
@@ -320,9 +334,13 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
       const response = await fetch('/api/email/send', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
         body: JSON.stringify({
           to: to.trim(),
+          recipientName: recipientName.trim() || to.trim(),
           from: settings.emailSettings.connectedEmail,
           replyTo: settings.emailSettings.connectedEmail,
           subject: subject.trim(),
@@ -333,52 +351,45 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
         }),
       });
 
-      const result = await response.json();
+      const result = await response.json().catch(() => null);
 
-      if (result.success) {
-        // Determine authentic delivery status from server dispatch result
-        const serverStatus = result.deliveryStatus || 
-          (result.dispatchResult?.sent ? 'delivered' : result.dispatchResult?.notConfigured ? 'queued' : 'failed');
+      if (response.ok && result?.success) {
+        const deliveryStatus: 'sent' | 'queued' =
+          result.deliveryStatus === 'sent' ? 'sent' : 'queued';
 
-        // Register with authentic server-provided status
-        const createdLog = addEmailLog({
-          to: to.trim(),
-          recipientName: recipientName || to.trim(),
-          from: settings.emailSettings.connectedEmail,
-          replyTo: settings.emailSettings.connectedEmail,
-          subject: subject.trim(),
-          body: body.trim(),
-          attachments: attachments,
-          status: serverStatus,
-        });
+        // Refresh from server in background if SSE is polling so the authoritative server log appears without duplication
+        void syncFromServer();
 
-        // Trigger Toast with authentic feedback
         setSendSuccessToast({
           show: true,
-          trackingId: result.trackingId || createdLog.trackingId,
+          trackingId: result.trackingId || result.emailLog?.trackingId || '',
           recipient: to.trim(),
+          deliveryStatus,
         });
 
-        if (!result.dispatchResult?.sent && result.dispatchResult?.error) {
-          setErrorMessage(`Notice: Email recorded in ledger (${serverStatus}). Gateway reported: ${result.dispatchResult.error}`);
+        if (deliveryStatus === 'queued') {
+          setErrorMessage(
+            result.dispatchResult?.error ||
+              'SMTP credentials are not configured on the server; email has been queued in the ledger rather than transmitted.'
+          );
         } else {
           setErrorMessage('');
         }
 
-        // Reset composer but keep chat log
+        // Reset composer
         setTo('');
         setRecipientName('');
         setSubject('');
         setBody('');
         setAttachments([]);
         setTimeout(() => {
-          setSendSuccessToast({ show: false, trackingId: '', recipient: '' });
+          setSendSuccessToast({ show: false, trackingId: '', recipient: '', deliveryStatus: 'sent' });
         }, 6000);
       } else {
-        throw new Error(result.error || 'Failed to dispatch email');
+        throw new Error(result?.error || `Failed to dispatch email (HTTP ${response.status})`);
       }
     } catch (err: any) {
-      setErrorMessage(err.message || 'Error occurred while sending email.');
+      setErrorMessage(err?.message || 'Error occurred while sending email.');
     } finally {
       setIsSending(false);
     }
@@ -431,23 +442,31 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
 
       {/* Success Notification Banner */}
       {sendSuccessToast.show && (
-        <div className="bg-emerald-500 text-black p-4 rounded-2xl font-bold shadow-2xl flex items-center justify-between animate-slideUp">
+        <div
+          className={`${
+            sendSuccessToast.deliveryStatus === 'sent' ? 'bg-emerald-500 text-black' : 'bg-amber-400 text-black'
+          } p-4 rounded-2xl font-bold shadow-2xl flex items-center justify-between animate-slideUp`}
+        >
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-full bg-black/20 flex items-center justify-center">
               <CheckCircle2 className="w-5 h-5 text-black" />
             </div>
             <div>
               <div className="text-sm font-extrabold">
-                Email Sent Successfully to {sendSuccessToast.recipient}
+                {sendSuccessToast.deliveryStatus === 'sent'
+                  ? `Email Sent Successfully to ${sendSuccessToast.recipient}`
+                  : `Email Queued in Server Ledger for ${sendSuccessToast.recipient}`}
               </div>
               <div className="text-xs opacity-90 font-mono">
-                Tracking ID: {sendSuccessToast.trackingId} • Sent via Connected Account ({settings.emailSettings.connectedEmail})
+                Tracking ID: {sendSuccessToast.trackingId} • Account ({settings.emailSettings.connectedEmail})
               </div>
             </div>
           </div>
           <button
             type="button"
-            onClick={() => setSendSuccessToast({ show: false, trackingId: '', recipient: '' })}
+            onClick={() =>
+              setSendSuccessToast({ show: false, trackingId: '', recipient: '', deliveryStatus: 'sent' })
+            }
             className="text-xs uppercase bg-black/20 hover:bg-black/30 px-3 py-1.5 rounded-lg cursor-pointer font-black"
           >
             Dismiss
@@ -471,7 +490,7 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
               </span>
             </div>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Powered by Google Gemini 3.7 Flash &amp; Connected Gmail Gateway: <span className="text-white font-mono">{settings.emailSettings.connectedEmail}</span>
+              Powered by Google Gemini 4 Hydrogen &amp; Connected Gmail Gateway: <span className="text-white font-mono">{settings.emailSettings.connectedEmail}</span>
             </p>
           </div>
         </div>
@@ -577,7 +596,7 @@ export const EmailChatbotWorkspace: React.FC<EmailChatbotWorkspaceProps> = ({
             {isGenerating && (
               <div className="flex items-center gap-2 p-3 bg-zinc-900/80 border border-zinc-800 rounded-2xl rounded-tl-none w-max animate-pulse">
                 <Sparkles className="w-4 h-4 text-[#FFC400] animate-spin" />
-                <span className="text-xs text-zinc-300 font-medium">Gemini 3.7 Flash composing email...</span>
+                <span className="text-xs text-zinc-300 font-medium">Gemini 4 Hydrogen composing email...</span>
               </div>
             )}
             <div ref={chatBottomRef} />

@@ -1,6 +1,8 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import cors from 'cors';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
@@ -8,6 +10,8 @@ import nodemailer from 'nodemailer';
 
 const app = express();
 const PORT = 3000;
+
+app.set('trust proxy', 1);
 
 // Body parsing with generous limit for attachments and portfolio image uploads
 app.use(express.json({ limit: '50mb' }));
@@ -31,11 +35,59 @@ app.use((req, res, next) => {
   next();
 });
 
-// Permissive CORS middleware strictly permitting https://www.graphicspunching.com and all production / preview origins
+// ============================================================
+// CORS & ORIGIN VALIDATION (PRODUCTION-HARDENED)
+// ============================================================
+
+function getConfiguredAllowedOrigins(): string[] {
+  const defaults = [
+    'https://www.graphicspunching.com',
+    'https://graphicspunching.com',
+  ];
+  const envOrigins = [
+    process.env.APP_URL,
+    process.env.VITE_SITE_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : undefined,
+    ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
+  ]
+    .map((v) => (v || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  return Array.from(new Set([...defaults, ...envOrigins]));
+}
+
+function isAllowedOrigin(origin?: string | null): boolean {
+  if (!origin) return true; // Same-origin server calls, curl, non-browser clients
+  const normalized = origin.trim().replace(/\/+$/, '');
+  const exactAllowlist = getConfiguredAllowedOrigins();
+  if (exactAllowlist.includes(normalized)) {
+    return true;
+  }
+  // Subdomains of production brand
+  if (/^https:\/\/([a-z0-9-]+\.)?graphicspunching\.com$/i.test(normalized)) {
+    return true;
+  }
+  // Local development & test hosts
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
+    return true;
+  }
+  // Cloud preview environments (AI Studio / Cloud Run / project Vercel previews)
+  if (
+    /^https:\/\/[a-z0-9.-]+\.(run\.app|aistudio\.google\.com|usercontent\.goog)$/i.test(normalized) ||
+    /^https:\/\/graphics-punching[a-z0-9-]*\.vercel\.app$/i.test(normalized)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const corsOptions: cors.CorsOptions = {
   origin: (requestOrigin, callback) => {
-    // If request has origin, reflect it; if not, permit
-    callback(null, requestOrigin || true);
+    if (isAllowedOrigin(requestOrigin)) {
+      return callback(null, requestOrigin || true);
+    }
+    return callback(null, false);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'HEAD'],
@@ -51,7 +103,6 @@ const corsOptions: cors.CorsOptions = {
     'If-Modified-Since',
     'Range',
     'X-Admin-Auth',
-    'X-Admin-Portal',
   ],
   exposedHeaders: ['Content-Length', 'Content-Type', 'X-Accel-Buffering'],
   maxAge: 86400,
@@ -60,21 +111,15 @@ const corsOptions: cors.CorsOptions = {
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
-// Explicit fallback CORS headers to guarantee non-blocking cross-origin communication
-app.use((req, res, next) => {
+// Reject untrusted cross-origin API requests explicitly
+app.use('/api', (req, res, next) => {
   const origin = req.headers.origin;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.removeHeader('Access-Control-Allow-Credentials');
+  if (origin && !isAllowedOrigin(origin)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Forbidden: Cross-origin request from unapproved origin.',
+    });
   }
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control, Pragma, X-Accel-Buffering, If-Modified-Since, Range, X-Admin-Auth, X-Admin-Portal'
-  );
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
@@ -84,18 +129,53 @@ app.use((req, res, next) => {
 // ============================================================
 // PERSISTENT STORAGE: SUPABASE / POSTGRESQL (PRODUCTION & SERVERLESS)
 // ============================================================
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-  console.warn(
-    '[STORAGE] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not configured. Running with in-memory persistence fallback.'
-  );
+function getSupabaseConfig() {
+  return {
+    url: (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, ''),
+    key: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+  };
 }
 
-// In-memory mirror cache of published live site data and chat conversations
+export function isSupabaseConfigured(): boolean {
+  const { url, key } = getSupabaseConfig();
+  return Boolean(url && key);
+}
+
+function isProductionDeployment(): boolean {
+  return process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+}
+
+export class DatabaseUnavailableError extends Error {
+  statusCode: number;
+  code: string;
+  constructor(message: string, code = 'DB_UNAVAILABLE', statusCode = 503) {
+    super(message);
+    this.name = 'DatabaseUnavailableError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+// Local-dev / test in-memory store (NOT used when Supabase is configured or in production)
 let inMemoryPublishedData: any = null;
 let inMemoryChatConversations: any[] = [];
+export interface TestStorageOverrides {
+  forceLocalInMemory?: boolean;
+  supabaseFetchOverride?: typeof fetch;
+}
+let testStorageOverrides: TestStorageOverrides = {};
+
+export function configureStorageForTests(overrides: TestStorageOverrides) {
+  testStorageOverrides = overrides || {};
+}
+
+export function resetInMemoryStateForTests() {
+  inMemoryPublishedData = null;
+  inMemoryChatConversations = [];
+  sentChatEmailMessageIds.clear();
+  revokedSessionIds.clear();
+  loginAttemptTracker.clear();
+}
 
 async function supabaseRequest(
   table: string,
@@ -106,27 +186,42 @@ async function supabaseRequest(
     prefer?: string;
   } = {}
 ) {
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-    throw new Error('Persistent database is not configured.');
+  const { url: supabaseUrl, key: supabaseKey } = getSupabaseConfig();
+  if (!supabaseUrl || !supabaseKey) {
+    throw new DatabaseUnavailableError(
+      'Persistent Supabase database is not configured (missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY).',
+      'DB_NOT_CONFIGURED',
+      503
+    );
   }
 
   const url =
-    `${SUPABASE_URL}/rest/v1/${table}` +
+    `${supabaseUrl}/rest/v1/${table}` +
     (options.query ? `?${options.query}` : '');
 
-  const response = await fetch(url, {
-    method: options.method || 'GET',
-    headers: {
-      apikey: SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-      'Content-Type': 'application/json',
-      Prefer: options.prefer || 'return=representation',
-    },
-    body:
-      options.body !== undefined
-        ? JSON.stringify(options.body)
-        : undefined,
-  });
+  const fetchImpl = testStorageOverrides.supabaseFetchOverride || fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: options.method || 'GET',
+      headers: {
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`,
+        'Content-Type': 'application/json',
+        Prefer: options.prefer || 'return=representation',
+      },
+      body:
+        options.body !== undefined
+          ? JSON.stringify(options.body)
+          : undefined,
+    });
+  } catch (networkErr: any) {
+    throw new DatabaseUnavailableError(
+      `Supabase connection error: ${networkErr?.message || 'Network failure'}`,
+      'DB_CONNECTION_ERROR',
+      503
+    );
+  }
 
   const text = await response.text();
   let data: any = null;
@@ -137,12 +232,14 @@ async function supabaseRequest(
   }
 
   if (!response.ok) {
-    throw new Error(
-      `Supabase ${response.status}: ${
+    throw new DatabaseUnavailableError(
+      `Supabase HTTP ${response.status}: ${
         typeof data === 'string'
           ? data
           : JSON.stringify(data)
-      }`
+      }`,
+      'DB_QUERY_ERROR',
+      503
     );
   }
 
@@ -288,8 +385,11 @@ const DATA_DIR = path.join(process.cwd(), 'data');
 const PUBLISHED_DATA_FILE = path.join(DATA_DIR, 'published_site_data.json');
 const CHAT_CONVERSATIONS_FILE = path.join(DATA_DIR, 'chat_conversations.json');
 
-// Initialize local disk cache for instant availability
+// Initialize local disk cache ONLY when running local non-production without Supabase
 function initStorageFromDisk() {
+  if (isSupabaseConfigured() || (isProductionDeployment() && !testStorageOverrides.forceLocalInMemory)) {
+    return;
+  }
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -309,7 +409,6 @@ function initStorageFromDisk() {
             publishedAt: parsed.publishedAt || parsed.published_at || new Date().toISOString(),
             publishNote: parsed.publishNote || parsed.publish_note || '',
           };
-          console.log(`[STORAGE] Loaded published site data (v${inMemoryPublishedData.version}) from disk.`);
         }
       }
     }
@@ -319,74 +418,85 @@ function initStorageFromDisk() {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
           inMemoryChatConversations = parsed;
-          console.log(`[STORAGE] Loaded ${inMemoryChatConversations.length} chat conversations from disk.`);
         }
       }
     }
   } catch (err: any) {
-    console.warn('[STORAGE] Initial disk read warning:', err?.message);
+    console.warn('[STORAGE] Initial local disk read warning:', err?.message);
   }
 }
 
-// Pre-seed memory from disk cache on launch
-initStorageFromDisk();
+if (process.env.NODE_ENV !== 'test') {
+  initStorageFromDisk();
+}
+
+function assertLocalDevFallbackAllowed() {
+  if (testStorageOverrides.forceLocalInMemory) return;
+  if (isSupabaseConfigured()) return;
+  if (isProductionDeployment()) {
+    throw new DatabaseUnavailableError(
+      'Production database unavailable: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.',
+      'DB_NOT_CONFIGURED',
+      503
+    );
+  }
+}
 
 async function getPublishedData() {
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-    try {
-      const rows = await supabaseRequest('site_state', {
-        query: 'id=eq.production&select=*',
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const rows = await supabaseRequest('site_state', {
+      query: 'id=eq.production&select=*',
+    });
+
+    if (!rows?.length) {
+      const initial = {
+        id: 'production',
+        settings: BASELINE_SETTINGS,
+        portfolio_items: [],
+        leads: [],
+        email_logs: [],
+        version: 1,
+        published_at: new Date().toISOString(),
+        publish_note: 'Initial production baseline',
+        updated_at: new Date().toISOString(),
+      };
+
+      const created = await supabaseRequest('site_state', {
+        method: 'POST',
+        query: 'on_conflict=id',
+        body: initial,
+        prefer: 'resolution=merge-duplicates,return=representation',
       });
 
-      if (!rows?.length) {
-        const initial = {
-          id: 'production',
-          settings: inMemoryPublishedData?.settings || BASELINE_SETTINGS,
-          portfolio_items: inMemoryPublishedData?.portfolioItems || [],
-          leads: inMemoryPublishedData?.leads || [],
-          email_logs: inMemoryPublishedData?.emailLogs || [],
-          version: inMemoryPublishedData?.version || 1,
-          published_at: inMemoryPublishedData?.publishedAt || new Date().toISOString(),
-          publish_note: inMemoryPublishedData?.publishNote || 'Initial production baseline',
-          updated_at: new Date().toISOString(),
-        };
-
-        const created = await supabaseRequest('site_state', {
-          method: 'POST',
-          body: initial,
-        });
-
-        const res = created?.[0] || initial;
-        inMemoryPublishedData = {
-          settings: res.settings,
-          portfolioItems: res.portfolio_items,
-          leads: res.leads,
-          emailLogs: res.email_logs,
-          version: res.version,
-          publishedAt: res.published_at,
-          publishNote: res.publish_note,
-        };
-        return res;
-      }
-
-      const row = rows[0];
+      const resRow = created?.[0] || initial;
       inMemoryPublishedData = {
-        settings: row.settings,
-        portfolioItems: row.portfolio_items,
-        leads: row.leads,
-        emailLogs: row.email_logs,
-        version: row.version,
-        publishedAt: row.published_at,
-        publishNote: row.publish_note,
+        settings: resRow.settings,
+        portfolioItems: resRow.portfolio_items || [],
+        leads: resRow.leads || [],
+        emailLogs: resRow.email_logs || [],
+        version: resRow.version || 1,
+        publishedAt: resRow.published_at,
+        publishNote: resRow.publish_note,
       };
-      return row;
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase getPublishedData failed, using local/in-memory state:', err?.message || err);
+      return resRow;
     }
+
+    const row = rows[0];
+    inMemoryPublishedData = {
+      settings: row.settings,
+      portfolioItems: row.portfolio_items || [],
+      leads: row.leads || [],
+      emailLogs: row.email_logs || [],
+      version: row.version || 1,
+      publishedAt: row.published_at,
+      publishNote: row.publish_note,
+    };
+    return row;
   }
 
-  // Local / In-memory fallback
-  if (!inMemoryPublishedData) {
+  assertLocalDevFallbackAllowed();
+
+  if (!inMemoryPublishedData && process.env.NODE_ENV !== 'test') {
     initStorageFromDisk();
   }
 
@@ -416,7 +526,7 @@ async function getPublishedData() {
 }
 
 async function savePublishedData(data: any) {
-  inMemoryPublishedData = {
+  const normalized = {
     settings: data.settings,
     portfolioItems: data.portfolioItems || data.portfolio_items || [],
     leads: data.leads || [],
@@ -426,199 +536,193 @@ async function savePublishedData(data: any) {
     publishNote: data.publishNote || data.publish_note || '',
   };
 
-  // Persist to local disk cache
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(PUBLISHED_DATA_FILE, JSON.stringify(inMemoryPublishedData, null, 2), 'utf-8');
-  } catch (diskErr: any) {
-    console.warn('[STORAGE] Local disk save warning:', diskErr?.message);
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const rows = await supabaseRequest('site_state', {
+      method: 'POST',
+      query: 'on_conflict=id',
+      prefer: 'resolution=merge-duplicates,return=representation',
+      body: {
+        id: 'production',
+        settings: normalized.settings,
+        portfolio_items: normalized.portfolioItems,
+        leads: normalized.leads,
+        email_logs: normalized.emailLogs,
+        version: normalized.version,
+        published_at: normalized.publishedAt,
+        publish_note: normalized.publishNote,
+        updated_at: new Date().toISOString(),
+      },
+    });
+    inMemoryPublishedData = normalized;
+    return rows?.[0] || normalized;
   }
 
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+  assertLocalDevFallbackAllowed();
+  inMemoryPublishedData = normalized;
+
+  if (process.env.NODE_ENV !== 'test') {
     try {
-      const rows = await supabaseRequest('site_state', {
-        method: 'PATCH',
-        query: 'id=eq.production',
-        body: {
-          settings: inMemoryPublishedData.settings,
-          portfolio_items: inMemoryPublishedData.portfolioItems,
-          leads: inMemoryPublishedData.leads,
-          email_logs: inMemoryPublishedData.emailLogs,
-          version: inMemoryPublishedData.version,
-          published_at: inMemoryPublishedData.publishedAt,
-          publish_note: inMemoryPublishedData.publishNote,
-          updated_at: new Date().toISOString(),
-        },
-      });
-      return rows?.[0] || inMemoryPublishedData;
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase savePublishedData failed, state saved locally:', err?.message || err);
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      fs.writeFileSync(PUBLISHED_DATA_FILE, JSON.stringify(inMemoryPublishedData, null, 2), 'utf-8');
+    } catch (diskErr: any) {
+      console.warn('[STORAGE] Local disk save warning:', diskErr?.message);
     }
   }
 
   return inMemoryPublishedData;
 }
 
+function mapSupabaseConversationRow(row: any) {
+  return {
+    id: row.id,
+    visitorId: row.visitor_id,
+    visitorName: row.visitor_name,
+    visitorEmail: row.visitor_email,
+    visitorPhone: row.visitor_phone,
+    status: row.status === 'active' ? 'open' : row.status || 'open',
+    unreadForAdmin: Number(row.unread_for_admin || 0),
+    unreadForVisitor: Number(row.unread_for_visitor || 0),
+    lastMessage: row.last_message || '',
+    lastEventType: row.last_event_type || '',
+    needsAdminFollowUp: Boolean(row.needs_admin_follow_up),
+    sessionInfo: row.session_info || {},
+    messages: Array.isArray(row.messages) ? row.messages : [],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastUpdatedAt: row.updated_at,
+  };
+}
+
 // Conversation persistence helpers
 async function getConversation(id: string) {
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-    try {
-      const rows = await supabaseRequest('chat_conversations', {
-        query: `id=eq.${encodeURIComponent(id)}&select=*`,
-      });
-      if (rows?.[0]) {
-        const row = rows[0];
-        return {
-          id: row.id,
-          visitorId: row.visitor_id,
-          visitorName: row.visitor_name,
-          visitorEmail: row.visitor_email,
-          visitorPhone: row.visitor_phone,
-          status: row.status,
-          unreadForAdmin: row.unread_for_admin,
-          unreadForVisitor: row.unread_for_visitor,
-          lastMessage: row.last_message,
-          lastEventType: row.last_event_type,
-          sessionInfo: row.session_info || {},
-          messages: row.messages || [],
-          createdAt: row.created_at,
-          updatedAt: row.updated_at,
-          lastUpdatedAt: row.updated_at,
-        };
-      }
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase getConversation error, fallback to memory:', err?.message);
-    }
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const rows = await supabaseRequest('chat_conversations', {
+      query: `id=eq.${encodeURIComponent(id)}&select=*`,
+    });
+    return rows?.[0] ? mapSupabaseConversationRow(rows[0]) : null;
   }
 
-  // Ensure disk state is fresh
-  try {
-    if (fs.existsSync(CHAT_CONVERSATIONS_FILE)) {
-      const raw = fs.readFileSync(CHAT_CONVERSATIONS_FILE, 'utf-8');
-      if (raw && raw.trim()) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          inMemoryChatConversations = parsed;
+  assertLocalDevFallbackAllowed();
+
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      if (fs.existsSync(CHAT_CONVERSATIONS_FILE)) {
+        const raw = fs.readFileSync(CHAT_CONVERSATIONS_FILE, 'utf-8');
+        if (raw && raw.trim()) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            inMemoryChatConversations = parsed;
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   return inMemoryChatConversations.find((c: any) => c.id === id) || null;
 }
 
 async function saveConversation(conversation: any) {
-  // Always reload from disk first to merge across worker processes
-  try {
-    if (fs.existsSync(CHAT_CONVERSATIONS_FILE)) {
-      const raw = fs.readFileSync(CHAT_CONVERSATIONS_FILE, 'utf-8');
-      if (raw && raw.trim()) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          inMemoryChatConversations = parsed;
+  const normalizedStatus = conversation.status === 'active' ? 'open' : conversation.status || 'open';
+  const normalizedConv = {
+    ...conversation,
+    status: normalizedStatus,
+    unreadForAdmin: Number(conversation.unreadForAdmin || 0),
+    unreadForVisitor: Number(conversation.unreadForVisitor || 0),
+    lastUpdatedAt: conversation.lastUpdatedAt || new Date().toISOString(),
+  };
+
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const payload = {
+      id: normalizedConv.id,
+      visitor_id: normalizedConv.visitorId || null,
+      visitor_name: normalizedConv.visitorName || '',
+      visitor_email: normalizedConv.visitorEmail || '',
+      visitor_phone: normalizedConv.visitorPhone || '',
+      status: normalizedStatus,
+      unread_for_admin: normalizedConv.unreadForAdmin,
+      unread_for_visitor: normalizedConv.unreadForVisitor,
+      last_message: normalizedConv.lastMessage || '',
+      last_event_type: normalizedConv.lastEventType || '',
+      needs_admin_follow_up: Boolean(normalizedConv.needsAdminFollowUp),
+      session_info: normalizedConv.sessionInfo || {},
+      messages: normalizedConv.messages || [],
+      updated_at: normalizedConv.lastUpdatedAt,
+    };
+
+    const rows = await supabaseRequest('chat_conversations', {
+      method: 'POST',
+      query: 'on_conflict=id',
+      body: payload,
+      prefer: 'resolution=merge-duplicates,return=representation',
+    });
+    return rows?.[0] ? mapSupabaseConversationRow(rows[0]) : normalizedConv;
+  }
+
+  assertLocalDevFallbackAllowed();
+
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      if (fs.existsSync(CHAT_CONVERSATIONS_FILE)) {
+        const raw = fs.readFileSync(CHAT_CONVERSATIONS_FILE, 'utf-8');
+        if (raw && raw.trim()) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            inMemoryChatConversations = parsed;
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
-  const idx = inMemoryChatConversations.findIndex((c: any) => c.id === conversation.id);
+  const idx = inMemoryChatConversations.findIndex((c: any) => c.id === normalizedConv.id);
   if (idx >= 0) {
-    inMemoryChatConversations[idx] = conversation;
+    inMemoryChatConversations[idx] = normalizedConv;
   } else {
-    inMemoryChatConversations.unshift(conversation);
+    inMemoryChatConversations.unshift(normalizedConv);
   }
 
-  // Persist to local disk cache synchronously
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
-  } catch (diskErr: any) {
-    console.warn('[STORAGE] Local disk save chat error:', diskErr?.message);
-  }
-
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+  if (process.env.NODE_ENV !== 'test') {
     try {
-      const payload = {
-        id: conversation.id,
-        visitor_id: conversation.visitorId || null,
-        visitor_name: conversation.visitorName || '',
-        visitor_email: conversation.visitorEmail || '',
-        visitor_phone: conversation.visitorPhone || '',
-        status: conversation.status || 'active',
-        unread_for_admin: Number(conversation.unreadForAdmin || 0),
-        unread_for_visitor: Number(conversation.unreadForVisitor || 0),
-        last_message: conversation.lastMessage || '',
-        last_event_type: conversation.lastEventType || '',
-        session_info: conversation.sessionInfo || {},
-        messages: conversation.messages || [],
-        updated_at: new Date().toISOString(),
-      };
-
-      const rows = await supabaseRequest('chat_conversations', {
-        method: 'POST',
-        query: 'on_conflict=id',
-        body: payload,
-        prefer: 'resolution=merge-duplicates,return=representation',
-      });
-      return rows?.[0] || conversation;
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase saveConversation error, saved on disk:', err?.message);
+      if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
+    } catch (diskErr: any) {
+      console.warn('[STORAGE] Local disk save chat error:', diskErr?.message);
     }
   }
 
-  return conversation;
+  return normalizedConv;
 }
 
 async function getAllConversations() {
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-    try {
-      const rows = await supabaseRequest('chat_conversations', {
-        query: 'select=*&order=updated_at.desc',
-      });
-      if (Array.isArray(rows)) {
-        const mapped = rows.map((row: any) => ({
-          id: row.id,
-          visitorId: row.visitor_id,
-          visitorName: row.visitor_name,
-          visitorEmail: row.visitor_email,
-          visitorPhone: row.visitor_phone,
-          status: row.status,
-          unreadForAdmin: row.unread_for_admin,
-          unreadForVisitor: row.unread_for_visitor,
-          lastMessage: row.last_message,
-          lastEventType: row.last_event_type,
-          sessionInfo: row.session_info || {},
-          messages: row.messages || [],
-          lastUpdatedAt: row.updated_at,
-          createdAt: row.created_at,
-        }));
-        inMemoryChatConversations = mapped;
-        return mapped;
-      }
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase getAllConversations error, fallback to local cache:', err?.message);
-    }
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const rows = await supabaseRequest('chat_conversations', {
+      query: 'select=*&order=updated_at.desc',
+    });
+    return Array.isArray(rows) ? rows.map(mapSupabaseConversationRow) : [];
   }
 
-  // Load authoritative state directly from persistent disk storage
-  try {
-    if (fs.existsSync(CHAT_CONVERSATIONS_FILE)) {
-      const raw = fs.readFileSync(CHAT_CONVERSATIONS_FILE, 'utf-8');
-      if (raw && raw.trim()) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          inMemoryChatConversations = parsed;
+  assertLocalDevFallbackAllowed();
+
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      if (fs.existsSync(CHAT_CONVERSATIONS_FILE)) {
+        const raw = fs.readFileSync(CHAT_CONVERSATIONS_FILE, 'utf-8');
+        if (raw && raw.trim()) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            inMemoryChatConversations = parsed;
+          }
         }
       }
+    } catch (diskErr: any) {
+      console.warn('[STORAGE] getAllConversations disk load error:', diskErr?.message);
     }
-  } catch (diskErr: any) {
-    console.warn('[STORAGE] getAllConversations disk load error:', diskErr?.message);
-  }
 
-  if (!inMemoryChatConversations || inMemoryChatConversations.length === 0) {
-    initStorageFromDisk();
+    if (!inMemoryChatConversations || inMemoryChatConversations.length === 0) {
+      initStorageFromDisk();
+    }
   }
 
   inMemoryChatConversations.sort(
@@ -630,143 +734,127 @@ async function getAllConversations() {
 }
 
 async function markConversationAsRead(id: string): Promise<boolean> {
-  let found = false;
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const rows = await supabaseRequest('chat_conversations', {
+      method: 'PATCH',
+      query: `id=eq.${encodeURIComponent(id)}`,
+      body: {
+        unread_for_admin: 0,
+        updated_at: new Date().toISOString(),
+      },
+    });
+    return Array.isArray(rows) && rows.length > 0;
+  }
+
+  assertLocalDevFallbackAllowed();
   const conv = inMemoryChatConversations.find((c) => c.id === id);
-  if (conv) {
-    conv.unreadForAdmin = 0;
-    conv.lastUpdatedAt = new Date().toISOString();
-    found = true;
-  }
+  if (!conv) return false;
+  conv.unreadForAdmin = 0;
+  conv.lastUpdatedAt = new Date().toISOString();
 
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
-  } catch {}
-
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-    try {
-      await supabaseRequest('chat_conversations', {
-        method: 'PATCH',
-        query: `id=eq.${encodeURIComponent(id)}`,
-        body: {
-          unread_for_admin: 0,
-          updated_at: new Date().toISOString(),
-        },
-      });
-      found = true;
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase markRead error:', err?.message);
-    }
-  }
-
-  return found;
-}
-
-async function markConversationAsUnread(id: string): Promise<boolean> {
-  let found = false;
-  const conv = inMemoryChatConversations.find((c) => c.id === id);
-  if (conv) {
-    conv.unreadForAdmin = Math.max(1, Number(conv.unreadForAdmin || 0) + 1);
-    conv.lastUpdatedAt = new Date().toISOString();
-    found = true;
-  }
-
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
-  } catch {}
-
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-    try {
-      await supabaseRequest('chat_conversations', {
-        method: 'PATCH',
-        query: `id=eq.${encodeURIComponent(id)}`,
-        body: {
-          unread_for_admin: 1,
-          updated_at: new Date().toISOString(),
-        },
-      });
-      found = true;
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase markUnread error:', err?.message);
-    }
-  }
-
-  return found;
-}
-
-async function archiveOrDeleteConversation(id: string, action: 'archive' | 'delete') {
-  if (action === 'delete') {
-    inMemoryChatConversations = inMemoryChatConversations.filter((c) => c.id !== id);
+  if (process.env.NODE_ENV !== 'test') {
     try {
       if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
       fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
     } catch {}
+  }
 
-    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-      try {
-        await supabaseRequest('chat_conversations', {
-          method: 'DELETE',
-          query: `id=eq.${encodeURIComponent(id)}`,
-        });
-      } catch (err: any) {
-        console.warn('[STORAGE] Supabase delete conversation error:', err?.message);
-      }
+  return true;
+}
+
+async function markConversationAsUnread(id: string): Promise<boolean> {
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const rows = await supabaseRequest('chat_conversations', {
+      method: 'PATCH',
+      query: `id=eq.${encodeURIComponent(id)}`,
+      body: {
+        unread_for_admin: 1,
+        updated_at: new Date().toISOString(),
+      },
+    });
+    return Array.isArray(rows) && rows.length > 0;
+  }
+
+  assertLocalDevFallbackAllowed();
+  const conv = inMemoryChatConversations.find((c) => c.id === id);
+  if (!conv) return false;
+  conv.unreadForAdmin = Math.max(1, Number(conv.unreadForAdmin || 0) + 1);
+  conv.lastUpdatedAt = new Date().toISOString();
+
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
+    } catch {}
+  }
+
+  return true;
+}
+
+async function archiveOrDeleteConversation(id: string, action: 'archive' | 'delete') {
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    if (action === 'delete') {
+      await supabaseRequest('chat_conversations', {
+        method: 'DELETE',
+        query: `id=eq.${encodeURIComponent(id)}`,
+      });
+    } else {
+      await supabaseRequest('chat_conversations', {
+        method: 'PATCH',
+        query: `id=eq.${encodeURIComponent(id)}`,
+        body: {
+          status: 'archived',
+          updated_at: new Date().toISOString(),
+        },
+      });
     }
+    return;
+  }
+
+  assertLocalDevFallbackAllowed();
+
+  if (action === 'delete') {
+    inMemoryChatConversations = inMemoryChatConversations.filter((c) => c.id !== id);
   } else {
     const conv = inMemoryChatConversations.find((c) => c.id === id);
     if (conv) {
       conv.status = 'archived';
       conv.lastUpdatedAt = new Date().toISOString();
     }
+  }
+  if (process.env.NODE_ENV !== 'test') {
     try {
       if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
       fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
     } catch {}
-
-    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-      try {
-        await supabaseRequest('chat_conversations', {
-          method: 'PATCH',
-          query: `id=eq.${encodeURIComponent(id)}`,
-          body: {
-            status: 'archived',
-            updated_at: new Date().toISOString(),
-          },
-        });
-      } catch (err: any) {
-        console.warn('[STORAGE] Supabase archive conversation error:', err?.message);
-      }
-    }
   }
 }
 
 async function updateConversationStatus(id: string, status: 'open' | 'in_progress' | 'resolved' | 'archived') {
-  const conv = inMemoryChatConversations.find((c) => c.id === id);
-  if (conv) {
-    conv.status = status;
-    conv.lastUpdatedAt = new Date().toISOString();
+  if (isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory) {
+    const rows = await supabaseRequest('chat_conversations', {
+      method: 'PATCH',
+      query: `id=eq.${encodeURIComponent(id)}`,
+      body: {
+        status,
+        updated_at: new Date().toISOString(),
+      },
+    });
+    return rows?.[0] ? mapSupabaseConversationRow(rows[0]) : null;
   }
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
-  } catch {}
 
-  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+  assertLocalDevFallbackAllowed();
+  const conv = inMemoryChatConversations.find((c) => c.id === id);
+  if (!conv) return null;
+  conv.status = status;
+  conv.lastUpdatedAt = new Date().toISOString();
+  if (process.env.NODE_ENV !== 'test') {
     try {
-      await supabaseRequest('chat_conversations', {
-        method: 'PATCH',
-        query: `id=eq.${encodeURIComponent(id)}`,
-        body: {
-          status,
-          updated_at: new Date().toISOString(),
-        },
-      });
-    } catch (err: any) {
-      console.warn('[STORAGE] Supabase update status error:', err?.message);
-    }
+      if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(CHAT_CONVERSATIONS_FILE, JSON.stringify(inMemoryChatConversations, null, 2), 'utf-8');
+    } catch {}
   }
-  return conv || null;
+  return conv;
 }
 
 // ============================================================
@@ -796,6 +884,40 @@ function getMailTransporter() {
   return null;
 }
 
+export function normalizeEmailAttachment(att: any) {
+  const filename = att?.name || att?.filename || 'attachment';
+  const raw = att?.data || att?.content;
+  if (typeof raw === 'string') {
+    const dataUrlMatch = raw.match(/^data:([^;]+);base64,(.+)$/i);
+    if (dataUrlMatch) {
+      return {
+        filename,
+        content: Buffer.from(dataUrlMatch[2], 'base64'),
+        contentType: att?.type || dataUrlMatch[1],
+      };
+    }
+    if (/^[A-Za-z0-9+/=\s]+$/.test(raw) && raw.length >= 16) {
+      return {
+        filename,
+        content: Buffer.from(raw.replace(/\s+/g, ''), 'base64'),
+        contentType: att?.type,
+      };
+    }
+  }
+  return {
+    filename,
+    content: raw,
+    contentType: att?.type,
+  };
+}
+
+let customMailTransporterForTests: { sendMail: (mail: any) => Promise<{ messageId: string }> } | null = null;
+export function setMailTransporterForTests(
+  transporter: { sendMail: (mail: any) => Promise<{ messageId: string }> } | null
+) {
+  customMailTransporterForTests = transporter;
+}
+
 async function dispatchRealEmail(options: {
   to: string;
   from?: string;
@@ -807,7 +929,7 @@ async function dispatchRealEmail(options: {
   cc?: string;
   bcc?: string;
 }): Promise<{ sent: boolean; messageId?: string; error?: string; notConfigured?: boolean }> {
-  const transporter = getMailTransporter();
+  const transporter = customMailTransporterForTests || getMailTransporter();
   if (!transporter) {
     return {
       sent: false,
@@ -817,7 +939,7 @@ async function dispatchRealEmail(options: {
   }
 
   try {
-    const fromAddress = options.from || process.env.SMTP_USER || 'graphicspunching264@gmail.com';
+    const fromAddress = options.from || process.env.SMTP_USER || process.env.GMAIL_USER || 'graphicspunching264@gmail.com';
     const info = await transporter.sendMail({
       from: fromAddress,
       to: options.to,
@@ -828,11 +950,7 @@ async function dispatchRealEmail(options: {
       cc: options.cc,
       bcc: options.bcc,
       attachments: Array.isArray(options.attachments)
-        ? options.attachments.map((att: any) => ({
-            filename: att.name || 'attachment',
-            content: att.data || att.content,
-            contentType: att.type,
-          }))
+        ? options.attachments.map(normalizeEmailAttachment)
         : undefined,
     });
 
@@ -977,12 +1095,16 @@ async function syncConversationToLead(conversation: any) {
   }
 }
 
-// Lazy initialize Gemini AI client
+// Lazy initialize Gemini AI client (refreshes cleanly if API key env changes)
 let aiClient: GoogleGenAI | null = null;
-function getGeminiClient(): GoogleGenAI {
-  if (!aiClient) {
+let aiClientKeyUsed = '';
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  if (!aiClient || aiClientKeyUsed !== apiKey) {
+    aiClientKeyUsed = apiKey;
     aiClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY || '',
+      apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -991,6 +1113,244 @@ function getGeminiClient(): GoogleGenAI {
     });
   }
   return aiClient;
+}
+
+let geminiOverrideForTests: {
+  models: { generateContent: (args: any) => Promise<{ text?: string }> };
+} | null = null;
+export function setGeminiClientForTests(
+  client: { models: { generateContent: (args: any) => Promise<{ text?: string }> } } | null
+) {
+  geminiOverrideForTests = client;
+}
+
+function getActiveGeminiClient(): { models: { generateContent: (args: any) => Promise<{ text?: string }> } } | null {
+  if (geminiOverrideForTests) return geminiOverrideForTests;
+  return getGeminiClient();
+}
+
+// ============================================================
+// CRYPTOGRAPHIC ADMIN AUTHENTICATION & SESSION ENGINE
+// ============================================================
+
+const ADMIN_SESSION_COOKIE = 'gp_admin_session';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const revokedSessionIds = new Set<string>();
+const loginAttemptTracker = new Map<string, number[]>();
+let ephemeralSigningKey: string | null = null;
+
+function getSessionSigningSecret(): string {
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (envSecret) return envSecret;
+
+  // Derive deterministic cross-lambda signing secret from provisioned backend secrets when running serverless
+  const seedMaterial = [
+    process.env.SUPABASE_SERVICE_ROLE_KEY || '',
+    process.env.ADMIN_PASSWORD || '',
+    process.env.GEMINI_API_KEY || '',
+  ].filter(Boolean).join('|');
+
+  if (seedMaterial) {
+    return crypto.createHmac('sha256', 'gp-session-key-derivation-v1').update(seedMaterial).digest('hex');
+  }
+
+  if (!ephemeralSigningKey) {
+    ephemeralSigningKey = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralSigningKey;
+}
+
+function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPasswordScrypt(password: string, storedHash: string): boolean {
+  if (!storedHash || !storedHash.startsWith('scrypt$')) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const [, salt, hexDigest] = parts;
+  try {
+    const expected = Buffer.from(hexDigest, 'hex');
+    const actual = crypto.scryptSync(password, salt, 64);
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function verifyEnvAdminPassword(passwordInput: string, envPassword: string): boolean {
+  const a = Buffer.from(passwordInput, 'utf8');
+  const b = Buffer.from(envPassword, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+interface AdminSessionPayload {
+  role: 'admin';
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+function issueAdminSessionToken(): { token: string; expiresAt: number; payload: AdminSessionPayload } {
+  const now = Date.now();
+  const payload: AdminSessionPayload = {
+    role: 'admin',
+    iat: now,
+    exp: now + SESSION_TTL_MS,
+    jti: crypto.randomBytes(12).toString('hex'),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(encoded)
+    .digest('base64url');
+  return {
+    token: `${encoded}.${signature}`,
+    expiresAt: payload.exp,
+    payload,
+  };
+}
+
+function verifySessionToken(token: string): AdminSessionPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSigningSecret())
+      .update(encoded)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as AdminSessionPayload;
+    if (!decoded || decoded.role !== 'admin' || typeof decoded.exp !== 'number' || !decoded.jti) {
+      return null;
+    }
+    if (Date.now() > decoded.exp) {
+      return null;
+    }
+    if (revokedSessionIds.has(decoded.jti)) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function extractAdminTokenFromRequest(req: express.Request): string {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    return authHeader.replace(/^Bearer\s+/i, '').trim();
+  }
+  const legacyHeader = req.headers['x-admin-auth'];
+  if (typeof legacyHeader === 'string' && legacyHeader.trim()) {
+    return legacyHeader.trim();
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[ADMIN_SESSION_COOKIE]) {
+    return cookies[ADMIN_SESSION_COOKIE];
+  }
+  // EventSource cannot attach custom Authorization headers across origins; allow token query ONLY on SSE stream routes
+  if (req.path.includes('/events') && typeof req.query.adminToken === 'string') {
+    return req.query.adminToken.trim();
+  }
+  return '';
+}
+
+function verifyAdminRequest(req: express.Request): boolean {
+  const token = extractAdminTokenFromRequest(req);
+  return Boolean(verifySessionToken(token));
+}
+
+function setAdminSessionCookie(req: express.Request, res: express.Response, token: string) {
+  const isSecure =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    isProductionDeployment();
+  const attrs = [
+    `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'Path=/',
+    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isSecure ? ['Secure', 'Partitioned'] : []),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearAdminSessionCookie(req: express.Request, res: express.Response) {
+  const isSecure =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    isProductionDeployment();
+  const attrs = [
+    `${ADMIN_SESSION_COOKIE}=`,
+    'HttpOnly',
+    'Path=/',
+    'Max-Age=0',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isSecure ? ['Secure', 'Partitioned'] : []),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Valid administrator session required.',
+    });
+  }
+  next();
+}
+
+function sanitizePublicSettings(settings: any) {
+  if (!settings || typeof settings !== 'object') return BASELINE_SETTINGS;
+  const copy = { ...settings };
+  delete copy.adminAuthHash;
+  delete copy.adminAuthUpdatedAt;
+  delete copy.revokedJtis;
+  return copy;
+}
+
+function sanitizePublicSitePayload(row: any) {
+  return {
+    settings: deepMerge(BASELINE_SETTINGS, sanitizePublicSettings(row.settings || {})),
+    portfolioItems: row.portfolio_items || row.portfolioItems || [],
+    publishedAt: row.published_at || row.publishedAt,
+    version: row.version || 1,
+  };
 }
 
 // ============================================================
@@ -1007,15 +1367,24 @@ interface SseClientConnection {
 const sseClientConnections = new Set<SseClientConnection>();
 
 function broadcastLiveSiteUpdate(updatePayload: any) {
-  const sseData = `data: ${JSON.stringify(updatePayload)}\n\n`;
+  // Sanitize any published settings broadcast before transmitting to public SSE clients
+  let wirePayload = updatePayload;
+  if (updatePayload?.type === 'published_update' && updatePayload.data) {
+    wirePayload = {
+      ...updatePayload,
+      data: sanitizePublicSitePayload(updatePayload.data),
+    };
+  }
+
+  const sseData = `data: ${JSON.stringify(wirePayload)}\n\n`;
   const deadClients: SseClientConnection[] = [];
   let deliveredCount = 0;
 
   for (const client of sseClientConnections) {
     // Visitor access isolation: do not broadcast one visitor's chat to another
-    if (updatePayload.type === 'chatbot_conversation_update' || updatePayload.type === 'chatbot_admin_reply') {
-      const convId = updatePayload.conversation?.id || updatePayload.conversationId;
-      const visId = updatePayload.conversation?.visitorId || updatePayload.visitorId;
+    if (wirePayload.type === 'chatbot_conversation_update' || wirePayload.type === 'chatbot_admin_reply') {
+      const convId = wirePayload.conversation?.id || wirePayload.conversationId;
+      const visId = wirePayload.conversation?.visitorId || wirePayload.visitorId;
       if (client.role === 'visitor') {
         const matchesConv = Boolean(client.conversationId && convId && client.conversationId === convId);
         const matchesVisitor = Boolean(client.visitorId && visId && client.visitorId === visId);
@@ -1024,11 +1393,11 @@ function broadcastLiveSiteUpdate(updatePayload: any) {
         }
       }
     } else if (
-      updatePayload.type === 'chatbot_unread_update' ||
-      updatePayload.type === 'chatbot_status_update' ||
-      updatePayload.type === 'new_lead' ||
-      updatePayload.type === 'new_email_log' ||
-      updatePayload.type === 'chatbot_conversations_refresh'
+      wirePayload.type === 'chatbot_unread_update' ||
+      wirePayload.type === 'chatbot_status_update' ||
+      wirePayload.type === 'new_lead' ||
+      wirePayload.type === 'new_email_log' ||
+      wirePayload.type === 'chatbot_conversations_refresh'
     ) {
       if (client.role === 'visitor') {
         continue; // Internal admin events only
@@ -1050,99 +1419,140 @@ function broadcastLiveSiteUpdate(updatePayload: any) {
     sseClientConnections.delete(dead);
   }
 
-  const targetConvId = updatePayload.conversation?.id || updatePayload.conversationId;
-  const targetMsgId = updatePayload.newMessage?.id || updatePayload.adminMessage?.id;
+  const targetConvId = wirePayload.conversation?.id || wirePayload.conversationId;
+  const targetMsgId = wirePayload.newMessage?.id || wirePayload.adminMessage?.id;
   console.log(
-    `[SSE BROADCAST DIAGNOSTIC] Event: ${updatePayload.type} | DeliveredTo: ${deliveredCount}/${sseClientConnections.size} connected clients | ConvID: ${targetConvId || 'n/a'} | MsgID: ${targetMsgId || 'n/a'}`
+    `[SSE BROADCAST] Event=${wirePayload.type} DeliveredTo=${deliveredCount}/${sseClientConnections.size} ConvID=${targetConvId || 'n/a'} MsgID=${targetMsgId || 'n/a'}`
   );
 }
 
 const handleSseStream = async (req: express.Request, res: express.Response) => {
-  const origin = req.headers.origin;
+  try {
+    const origin = req.headers.origin;
+    if (origin && !isAllowedOrigin(origin)) {
+      return res.status(403).json({ success: false, error: 'Origin not allowed' });
+    }
 
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform, no-store, must-revalidate');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
+    const role = (req.query.role as string) === 'admin' ? 'admin' : 'visitor';
+    const conversationId = typeof req.query.conversationId === 'string' ? req.query.conversationId.trim() : undefined;
+    const visitorId = typeof req.query.visitorId === 'string' ? req.query.visitorId.trim() : undefined;
 
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.removeHeader('Access-Control-Allow-Credentials');
-  }
+    if (role === 'admin' && !verifyAdminRequest(req)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid administrator session required for admin event stream.',
+      });
+    }
 
-  res.writeHead(200);
+    if (role === 'visitor' && !visitorId) {
+      return res.status(400).json({
+        success: false,
+        error: 'visitorId query parameter is required for visitor event stream.',
+      });
+    }
 
-  if (typeof (res as any).flushHeaders === 'function') {
-    (res as any).flushHeaders();
-  }
-
-  // Send initial 2KB comment padding to punch through reverse proxy buffers
-  res.write(`: ${' '.repeat(2048)}\n\n`);
-  if (typeof (res as any).flush === 'function') {
-    (res as any).flush();
-  }
-
-  const role = (req.query.role as string) === 'admin' ? 'admin' : 'visitor';
-  const conversationId = (req.query.conversationId as string) || undefined;
-  const visitorId = (req.query.visitorId as string) || undefined;
-
-  const clientInfo: SseClientConnection = {
-    res,
-    role,
-    conversationId,
-    visitorId,
-  };
-
-  sseClientConnections.add(clientInfo);
-  console.log(`[SSE CONNECT DIAGNOSTIC] New ${role} connection added. ConvID: ${conversationId || 'none'} | Total connections: ${sseClientConnections.size}`);
-
-  // Send immediate initial connection confirmation packet
-  const published = await getPublishedData();
-  const connectPacket = {
-    type: 'connected',
-    role,
-    conversationId,
-    publishedAt: published?.published_at || published?.publishedAt || null,
-    version: published?.version || 1,
-    activeAdminClients: Array.from(sseClientConnections).filter((c) => c.role === 'admin').length,
-    activeVisitorClients: Array.from(sseClientConnections).filter((c) => c.role === 'visitor').length,
-    timestamp: new Date().toISOString(),
-  };
-
-  res.write(`data: ${JSON.stringify(connectPacket)}\n\n`);
-  if (typeof (res as any).flush === 'function') {
-    (res as any).flush();
-  }
-
-  // Periodic keep-alive heartbeat every 15 seconds
-  const heartbeatInterval = setInterval(() => {
-    try {
-      res.write(`: heartbeat\n\nevent: ping\ndata: {"time":"${new Date().toISOString()}"}\n\n`);
-      if (typeof (res as any).flush === 'function') {
-        (res as any).flush();
+    if (role === 'visitor' && conversationId) {
+      const conv = await getConversation(conversationId);
+      if (conv && conv.visitorId && conv.visitorId !== visitorId) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Conversation does not belong to visitorId.',
+        });
       }
-    } catch {
+    }
+
+    const published = await getPublishedData();
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform, no-store, must-revalidate');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
+    if (origin && isAllowedOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+
+    res.writeHead(200);
+
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    // Reconnect hint + buffer punch padding
+    res.write(`retry: 3000\n: ${' '.repeat(2048)}\n\n`);
+    if (typeof (res as any).flush === 'function') {
+      (res as any).flush();
+    }
+
+    const clientInfo: SseClientConnection = {
+      res,
+      role,
+      conversationId,
+      visitorId,
+    };
+
+    sseClientConnections.add(clientInfo);
+    console.log(`[SSE CONNECT] Role=${role} ConvID=${conversationId || 'none'} ActiveClients=${sseClientConnections.size}`);
+
+    const connectPacket = {
+      type: 'connected',
+      role,
+      mode: process.env.VERCEL ? 'serverless' : 'persistent',
+      conversationId,
+      publishedAt: published?.published_at || published?.publishedAt || null,
+      version: published?.version || 1,
+      activeAdminClients: Array.from(sseClientConnections).filter((c) => c.role === 'admin').length,
+      activeVisitorClients: Array.from(sseClientConnections).filter((c) => c.role === 'visitor').length,
+      timestamp: new Date().toISOString(),
+    };
+
+    res.write(`data: ${JSON.stringify(connectPacket)}\n\n`);
+    if (typeof (res as any).flush === 'function') {
+      (res as any).flush();
+    }
+
+    const heartbeatInterval = setInterval(() => {
+      try {
+        res.write(`: heartbeat\n\nevent: ping\ndata: {"time":"${new Date().toISOString()}"}\n\n`);
+        if (typeof (res as any).flush === 'function') {
+          (res as any).flush();
+        }
+      } catch {
+        clearInterval(heartbeatInterval);
+        sseClientConnections.delete(clientInfo);
+      }
+    }, 15000);
+
+    req.on('close', () => {
       clearInterval(heartbeatInterval);
       sseClientConnections.delete(clientInfo);
+      console.log(`[SSE DISCONNECT] Role=${role} RemainingClients=${sseClientConnections.size}`);
+    });
+  } catch (err: any) {
+    console.error('[SSE INIT ERROR]', err);
+    if (!res.headersSent) {
+      const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || 'Unable to establish event stream.',
+      });
     }
-  }, 15000);
-
-  req.on('close', () => {
-    clearInterval(heartbeatInterval);
-    sseClientConnections.delete(clientInfo);
-    console.log(`[SSE DISCONNECT DIAGNOSTIC] ${role} disconnected. Remaining connections: ${sseClientConnections.size}`);
-  });
+  }
 };
 
 const handleSsePost = (req: express.Request, res: express.Response) => {
+  if (!verifyAdminRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: Administrator authorization required to broadcast events.',
+    });
+  }
   const eventPayload = req.body || {};
   broadcastLiveSiteUpdate(eventPayload);
-  res.json({
+  return res.json({
     success: true,
     message: 'Event received and broadcasted to active live SSE clients',
     activeClients: sseClientConnections.size,
@@ -1155,50 +1565,315 @@ app.get(['/api/events', '/api/site/events'], handleSseStream);
 app.post(['/api/events', '/api/site/events'], handleSsePost);
 app.options(['/api/events', '/api/site/events'], (req, res) => res.sendStatus(204));
 
-// 1. Health & Server Status check endpoint
-app.get('/api/health', async (req, res) => {
-  const published = await getPublishedData();
-  res.json({
-    status: 'ok',
-    timestamp: new Date().toISOString(),
-    service: 'Graphics Punching Portal API',
-    storageMode: SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY ? 'supabase_postgres' : 'in_memory_fallback',
-    lastPublishedAt: published?.published_at || published?.publishedAt || null,
-    version: published?.version || 1,
-    activeLiveClients: sseClientConnections.size,
-    activeAdminClients: Array.from(sseClientConnections).filter((c) => c.role === 'admin').length,
-    activeVisitorClients: Array.from(sseClientConnections).filter((c) => c.role === 'visitor').length,
-  });
+// ============================================================
+// ADMIN AUTHENTICATION ENDPOINTS
+// ============================================================
+
+app.get('/api/admin/auth/status', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    const envPassword = (process.env.ADMIN_PASSWORD || '').trim();
+    const published = await getPublishedData();
+    const storedHash = published?.settings?.adminAuthHash || '';
+    const initialized = Boolean(envPassword || storedHash);
+    const authenticated = verifyAdminRequest(req);
+
+    return res.json({
+      success: true,
+      initialized,
+      requiresSetup: !initialized,
+      envManaged: Boolean(envPassword),
+      authenticated,
+    });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Unable to verify authentication status.',
+    });
+  }
 });
 
-// 2. Fetch Live Published Website Data
+app.post('/api/admin/auth/setup', async (req, res) => {
+  try {
+    const envPassword = (process.env.ADMIN_PASSWORD || '').trim();
+    if (envPassword) {
+      return res.status(409).json({
+        success: false,
+        error: 'Administrator password is managed via environment configuration.',
+      });
+    }
+
+    const password = String(req.body?.password || '').trim();
+    if (password.length < 8) {
+      return res.status(400).json({
+        success: false,
+        error: 'Administrator password must be at least 8 characters long.',
+      });
+    }
+
+    const current = await getPublishedData();
+    if (current?.settings?.adminAuthHash) {
+      return res.status(409).json({
+        success: false,
+        error: 'Administrator credentials are already configured. Please sign in.',
+      });
+    }
+
+    const adminAuthHash = hashPasswordScrypt(password);
+    const nextSettings = {
+      ...(current.settings || BASELINE_SETTINGS),
+      adminAuthHash,
+      adminAuthUpdatedAt: new Date().toISOString(),
+    };
+
+    await savePublishedData({
+      settings: nextSettings,
+      portfolioItems: current.portfolio_items || current.portfolioItems || [],
+      leads: current.leads || [],
+      emailLogs: current.email_logs || current.emailLogs || [],
+      version: current.version || 1,
+      publishedAt: current.published_at || current.publishedAt || new Date().toISOString(),
+      publishNote: current.publish_note || current.publishNote || 'Administrator credentials initialized',
+    });
+
+    const session = issueAdminSessionToken();
+    setAdminSessionCookie(req, res, session.token);
+
+    return res.json({
+      success: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      message: 'Administrator password configured and session started.',
+    });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Failed to configure administrator password.',
+    });
+  }
+});
+
+app.post('/api/admin/auth/login', async (req, res) => {
+  try {
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const recentFailures = (loginAttemptTracker.get(clientIp) || []).filter((ts) => now - ts < 15 * 60 * 1000);
+    if (recentFailures.length >= 10) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many failed sign-in attempts. Please wait 15 minutes before trying again.',
+      });
+    }
+
+    const password = String(req.body?.password || '').trim();
+    if (!password) {
+      return res.status(400).json({
+        success: false,
+        error: 'Password is required.',
+      });
+    }
+
+    const envPassword = (process.env.ADMIN_PASSWORD || '').trim();
+    const published = await getPublishedData();
+    const storedHash = published?.settings?.adminAuthHash || '';
+
+    if (!envPassword && !storedHash) {
+      return res.status(409).json({
+        success: false,
+        requiresSetup: true,
+        error: 'Administrator password has not been set up yet.',
+      });
+    }
+
+    const valid = envPassword
+      ? verifyEnvAdminPassword(password, envPassword)
+      : verifyPasswordScrypt(password, storedHash);
+
+    if (!valid) {
+      recentFailures.push(now);
+      loginAttemptTracker.set(clientIp, recentFailures);
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid administrator password.',
+      });
+    }
+
+    loginAttemptTracker.delete(clientIp);
+    const session = issueAdminSessionToken();
+    setAdminSessionCookie(req, res, session.token);
+
+    return res.json({
+      success: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      envManaged: Boolean(envPassword),
+    });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Authentication service error.',
+    });
+  }
+});
+
+app.post('/api/admin/auth/logout', (req, res) => {
+  const token = extractAdminTokenFromRequest(req);
+  const payload = verifySessionToken(token);
+  if (payload?.jti) {
+    revokedSessionIds.add(payload.jti);
+    if (revokedSessionIds.size > 1000) {
+      const oldest = revokedSessionIds.values().next().value;
+      if (oldest) revokedSessionIds.delete(oldest);
+    }
+  }
+  clearAdminSessionCookie(req, res);
+  return res.json({ success: true, message: 'Logged out successfully.' });
+});
+
+app.post('/api/admin/auth/change-password', requireAdmin, async (req, res) => {
+  try {
+    const envPassword = (process.env.ADMIN_PASSWORD || '').trim();
+    if (envPassword) {
+      return res.status(400).json({
+        success: false,
+        error: 'Password is managed by the ADMIN_PASSWORD environment variable in deployment settings.',
+      });
+    }
+
+    const currentPassword = String(req.body?.currentPassword || '').trim();
+    const newPassword = String(req.body?.newPassword || '').trim();
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ success: false, error: 'Current and new passwords are required.' });
+    }
+    if (newPassword.length < 8) {
+      return res.status(400).json({ success: false, error: 'New password must be at least 8 characters long.' });
+    }
+
+    const current = await getPublishedData();
+    const storedHash = current?.settings?.adminAuthHash || '';
+    if (!verifyPasswordScrypt(currentPassword, storedHash)) {
+      return res.status(401).json({ success: false, error: 'Current password is incorrect.' });
+    }
+
+    const oldToken = verifySessionToken(extractAdminTokenFromRequest(req));
+    if (oldToken?.jti) revokedSessionIds.add(oldToken.jti);
+
+    const nextSettings = {
+      ...(current.settings || BASELINE_SETTINGS),
+      adminAuthHash: hashPasswordScrypt(newPassword),
+      adminAuthUpdatedAt: new Date().toISOString(),
+    };
+
+    await savePublishedData({
+      settings: nextSettings,
+      portfolioItems: current.portfolio_items || current.portfolioItems || [],
+      leads: current.leads || [],
+      emailLogs: current.email_logs || current.emailLogs || [],
+      version: current.version || 1,
+      publishedAt: current.published_at || current.publishedAt || new Date().toISOString(),
+      publishNote: current.publish_note || current.publishNote || 'Administrator password updated',
+    });
+
+    const freshSession = issueAdminSessionToken();
+    setAdminSessionCookie(req, res, freshSession.token);
+
+    return res.json({
+      success: true,
+      token: freshSession.token,
+      expiresAt: freshSession.expiresAt,
+      message: 'Administrator password updated successfully.',
+    });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Failed to update administrator password.',
+    });
+  }
+});
+
+// 1. Health & Server Status check endpoint (with real DB validation)
+app.get('/api/health', async (req, res) => {
+  try {
+    const published = await getPublishedData();
+    return res.json({
+      status: 'ok',
+      dbConnected: true,
+      timestamp: new Date().toISOString(),
+      service: 'Graphics Punching Portal API',
+      storageMode: isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory
+        ? 'supabase_postgres'
+        : 'local_dev_disk',
+      serverless: Boolean(process.env.VERCEL),
+      realtimeMode: process.env.VERCEL ? 'hybrid_polling' : 'sse',
+      lastPublishedAt: published?.published_at || published?.publishedAt || null,
+      version: published?.version || 1,
+      activeLiveClients: sseClientConnections.size,
+      activeAdminClients: Array.from(sseClientConnections).filter((c) => c.role === 'admin').length,
+      activeVisitorClients: Array.from(sseClientConnections).filter((c) => c.role === 'visitor').length,
+    });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 503;
+    return res.status(status).json({
+      status: 'error',
+      dbConnected: false,
+      storageMode: isSupabaseConfigured() ? 'supabase_postgres_error' : 'unconfigured',
+      error: err?.message || 'Database health check failed.',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+// 2. Fetch Live Published Website Data (Public - NO leads, emailLogs, or credentials)
 app.get('/api/site/data', async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     const row = await getPublishedData();
+    const data = sanitizePublicSitePayload(row);
 
-    const data = {
-      settings: deepMerge(BASELINE_SETTINGS, row.settings || {}),
-      portfolioItems: row.portfolio_items || row.portfolioItems || [],
-      leads: row.leads || [],
-      emailLogs: row.email_logs || row.emailLogs || [],
-      publishedAt: row.published_at || row.publishedAt,
-      version: row.version,
-    };
-
-    res.json({
+    return res.json({
       success: true,
       hasCustomData: true,
-      publishedAt: row.published_at || row.publishedAt,
-      version: row.version,
+      publishedAt: data.publishedAt,
+      version: data.version,
       data,
     });
   } catch (error: any) {
-    console.error('[SITE DATA]', error);
-    res.status(500).json({
+    console.error('[SITE DATA ERROR]', error);
+    const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+    return res.status(status).json({
       success: false,
-      error: 'Unable to load published website data.',
-      details: error?.message,
+      error: error?.message || 'Unable to load published website data.',
+    });
+  }
+});
+
+// 2b. Fetch Full Admin Data (Protected - includes leads & email logs)
+app.get('/api/admin/data', requireAdmin, async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    const row = await getPublishedData();
+    const publicPart = sanitizePublicSitePayload(row);
+
+    return res.json({
+      success: true,
+      publishedAt: publicPart.publishedAt,
+      version: publicPart.version,
+      data: {
+        ...publicPart,
+        leads: row.leads || [],
+        emailLogs: row.email_logs || row.emailLogs || [],
+      },
+    });
+  } catch (error: any) {
+    const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: error?.message || 'Unable to load admin data.',
     });
   }
 });
@@ -1207,17 +1882,18 @@ app.get('/api/site/version', async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     const row = await getPublishedData();
-    res.json({
+    return res.json({
       success: true,
       version: row.version || 1,
       publishedAt: row.published_at || row.publishedAt || null,
     });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error?.message });
+    const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+    return res.status(status).json({ success: false, error: error?.message });
   }
 });
 
-// 3. Reusable Canonical Publish Handler
+// 3. Reusable Canonical Publish Handler (Protected)
 async function handlePublishRequest(req: express.Request, res: express.Response) {
   try {
     if (req.method === 'GET') {
@@ -1227,17 +1903,31 @@ async function handlePublishRequest(req: express.Request, res: express.Response)
         status: 'ready',
         version: current.version,
         publishedAt: current.published_at || current.publishedAt,
-        activeClients: sseClientConnections.size,
+        activeClients: verifyAdminRequest(req) ? sseClientConnections.size : undefined,
+      });
+    }
+
+    if (!verifyAdminRequest(req)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Administrator session required to publish changes.',
       });
     }
 
     const payload = req.body || {};
     const current = await getPublishedData();
 
+    const incomingSettings = sanitizePublicSettings(payload.settings || payload.data?.settings || {});
     const mergedSettings = deepMerge(
       BASELINE_SETTINGS,
-      deepMerge(current.settings || {}, payload.settings || payload.data?.settings || {})
+      deepMerge(current.settings || {}, incomingSettings)
     );
+
+    // Preserve server-only adminAuthHash regardless of client payload
+    if (current.settings?.adminAuthHash) {
+      mergedSettings.adminAuthHash = current.settings.adminAuthHash;
+      mergedSettings.adminAuthUpdatedAt = current.settings.adminAuthUpdatedAt;
+    }
 
     const newVersion = Number(current.version || 0) + 1;
     const publishedAt = new Date().toISOString();
@@ -1247,8 +1937,12 @@ async function handlePublishRequest(req: express.Request, res: express.Response)
       portfolioItems: Array.isArray(payload.portfolioItems || payload.data?.portfolioItems)
         ? (payload.portfolioItems || payload.data?.portfolioItems)
         : current.portfolio_items || current.portfolioItems || [],
-      leads: payload.leads || payload.data?.leads || current.leads || [],
-      emailLogs: payload.emailLogs || payload.data?.emailLogs || current.email_logs || current.emailLogs || [],
+      leads: Array.isArray(payload.leads || payload.data?.leads)
+        ? (payload.leads || payload.data?.leads)
+        : current.leads || [],
+      emailLogs: Array.isArray(payload.emailLogs || payload.data?.emailLogs)
+        ? (payload.emailLogs || payload.data?.emailLogs)
+        : current.email_logs || current.emailLogs || [],
       publishedAt,
       version: newVersion,
       publishNote: payload.note || payload.data?.note || 'Admin published website changes',
@@ -1256,11 +1950,12 @@ async function handlePublishRequest(req: express.Request, res: express.Response)
 
     await savePublishedData(published);
 
+    const publicSnapshot = sanitizePublicSitePayload(published);
     broadcastLiveSiteUpdate({
       type: 'published_update',
       version: newVersion,
       publishedAt,
-      data: published,
+      data: publicSnapshot,
     });
 
     console.log(`[CMS PUBLISH] Synchronized production version ${newVersion} at ${publishedAt}`);
@@ -1270,42 +1965,48 @@ async function handlePublishRequest(req: express.Request, res: express.Response)
       message: 'Website published successfully.',
       version: newVersion,
       publishedAt,
-      data: published,
+      data: {
+        ...publicSnapshot,
+        leads: published.leads,
+        emailLogs: published.emailLogs,
+      },
     });
   } catch (error: any) {
     console.error('[CMS PUBLISH ERROR]', error);
-    return res.status(500).json({
+    const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+    return res.status(status).json({
       success: false,
       error: error?.message || 'Failed to publish website.',
     });
   }
 }
 
-// Canonical registration for publish endpoints - NO duplicate routes
-app.get(['/api/publish', '/api/site/publish', '/api/admin/publish'], handlePublishRequest);
-app.post(['/api/publish', '/api/site/publish', '/api/admin/publish', '/api/site/data'], handlePublishRequest);
+app.get(['/api/publish', '/api/site/publish'], handlePublishRequest);
+app.get('/api/admin/publish', requireAdmin, handlePublishRequest);
+app.post(['/api/publish', '/api/site/publish', '/api/admin/publish', '/api/site/data'], requireAdmin, handlePublishRequest);
 app.options(['/api/publish', '/api/site/publish', '/api/admin/publish', '/api/site/data'], (req, res) => res.sendStatus(204));
 
 // 4. Submit Customer Quote Request / Contact Lead
 const handleLeadSubmit = async (req: express.Request, res: express.Response) => {
   try {
-    const leadData = req.body;
-    if (!leadData.name && !leadData.fullName) {
+    const leadData = req.body || {};
+    const name = String(leadData.name || leadData.fullName || '').trim();
+    if (!name) {
       return res.status(400).json({ success: false, error: 'Name is required' });
     }
 
     const newLead = {
       id: `lead-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      name: leadData.name || leadData.fullName,
-      email: leadData.email || '',
-      phone: leadData.phone || '',
-      company: leadData.company || leadData.businessName || '',
-      serviceInterested: leadData.serviceInterested || leadData.service || 'Vector Art / Digitizing',
-      projectDetails: leadData.projectDetails || leadData.message || '',
+      name,
+      email: String(leadData.email || '').trim(),
+      phone: String(leadData.phone || '').trim(),
+      company: String(leadData.company || leadData.businessName || '').trim(),
+      serviceInterested: String(leadData.serviceInterested || leadData.service || 'Vector Art / Digitizing').trim(),
+      projectDetails: String(leadData.projectDetails || leadData.message || '').trim(),
       date: new Date().toISOString(),
       status: 'new',
-      source: leadData.source || 'Website Quote Form',
-      estimateTotal: leadData.estimateTotal || null,
+      source: String(leadData.source || 'Website Quote Form').trim(),
+      estimateTotal: leadData.estimateTotal ?? null,
     };
 
     const published = await getPublishedData();
@@ -1324,14 +2025,12 @@ const handleLeadSubmit = async (req: express.Request, res: express.Response) => 
       lead: newLead,
     });
 
-    // Record in Dispatched Email Logs with status queued
-    await recordDispatchedEmailLog({
-      to: 'graphicspunching264@gmail.com',
-      recipientName: 'Administrator',
-      from: 'Website Lead Engine <graphicspunching264@gmail.com>',
-      replyTo: newLead.email || 'graphicspunching264@gmail.com',
-      subject: `[New Lead] ${newLead.name} - ${newLead.serviceInterested}`,
-      body: `======================================================================
+    const recipientEmail =
+      published.settings?.emailSettings?.notificationEmail ||
+      published.settings?.contact?.email ||
+      'graphicspunching264@gmail.com';
+    const subject = `[New Lead] ${newLead.name} - ${newLead.serviceInterested}`;
+    const body = `======================================================================
 GRAPHICS PUNCHING • NEW CUSTOMER INQUIRY / LEAD RECEIVED
 ======================================================================
 
@@ -1350,32 +2049,119 @@ ${newLead.estimateTotal ? `ESTIMATED TOTAL: $${newLead.estimateTotal}` : ''}
 
 Graphics Punching Production Desk — 24/7 Intake
 Phone: +1 (607) 205-0030 | graphicspunching264@gmail.com
-======================================================================`,
-      status: 'queued',
+======================================================================`;
+
+    const dispatchResult = await dispatchRealEmail({
+      to: recipientEmail,
+      replyTo: newLead.email || 'graphicspunching264@gmail.com',
+      subject,
+      body,
     });
 
-    res.json({
+    const emailStatus: 'sent' | 'queued' | 'failed' = dispatchResult.sent
+      ? 'sent'
+      : dispatchResult.notConfigured
+      ? 'queued'
+      : 'failed';
+
+    await recordDispatchedEmailLog({
+      to: recipientEmail,
+      recipientName: 'Administrator',
+      from: 'Website Lead Engine <graphicspunching264@gmail.com>',
+      replyTo: newLead.email || 'graphicspunching264@gmail.com',
+      subject,
+      body,
+      status: emailStatus,
+      providerMessageId: dispatchResult.messageId || null,
+      error: dispatchResult.error || null,
+    });
+
+    return res.json({
       success: true,
       lead: newLead,
-      message: 'Lead recorded and forwarded successfully',
+      emailDeliveryStatus: emailStatus,
+      emailError: dispatchResult.error || undefined,
+      message: dispatchResult.sent
+        ? 'Quote request persisted and notification email delivered.'
+        : 'Quote request saved to our production desk.',
     });
   } catch (err: any) {
     console.error('Error recording lead:', err);
-    res.status(500).json({ success: false, error: 'Failed to record lead' });
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Failed to record quote request.',
+    });
   }
 };
 
 app.post(['/api/leads/submit', '/api/leads', '/api/contact'], handleLeadSubmit);
 
-// 5. Reset Published Data to Default Factory State
+// Admin Lead Management Routes
+app.post('/api/leads/update', requireAdmin, async (req, res) => {
+  try {
+    const { id, updates } = req.body || {};
+    if (!id || !updates) {
+      return res.status(400).json({ success: false, error: 'Lead id and updates are required.' });
+    }
+    const published = await getPublishedData();
+    const leads = Array.isArray(published.leads) ? [...published.leads] : [];
+    const idx = leads.findIndex((l: any) => l.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ success: false, error: 'Lead not found.' });
+    }
+    leads[idx] = { ...leads[idx], ...updates };
+    await savePublishedData({
+      settings: published.settings || BASELINE_SETTINGS,
+      portfolioItems: published.portfolio_items || published.portfolioItems || [],
+      leads,
+      emailLogs: published.email_logs || published.emailLogs || [],
+      version: Number(published.version || 1) + 1,
+      publishedAt: new Date().toISOString(),
+    });
+    return res.json({ success: true, lead: leads[idx] });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({ success: false, error: err?.message || 'Failed to update lead.' });
+  }
+});
+
+app.delete('/api/leads/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const published = await getPublishedData();
+    const leads = (published.leads || []).filter((l: any) => l.id !== id);
+    await savePublishedData({
+      settings: published.settings || BASELINE_SETTINGS,
+      portfolioItems: published.portfolio_items || published.portfolioItems || [],
+      leads,
+      emailLogs: published.email_logs || published.emailLogs || [],
+      version: Number(published.version || 1) + 1,
+      publishedAt: new Date().toISOString(),
+    });
+    return res.json({ success: true, id });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({ success: false, error: err?.message || 'Failed to delete lead.' });
+  }
+});
+
+// 5. Reset Published Data to Default Factory State (Strictly Protected POST Only)
 const handleReset = async (req: express.Request, res: express.Response) => {
   try {
+    const current = await getPublishedData();
+    const resetSettings: any = { ...BASELINE_SETTINGS };
+    if (current?.settings?.adminAuthHash) {
+      resetSettings.adminAuthHash = current.settings.adminAuthHash;
+      resetSettings.adminAuthUpdatedAt = current.settings.adminAuthUpdatedAt;
+    }
+
     const initialData = {
-      settings: BASELINE_SETTINGS,
+      settings: resetSettings,
       portfolioItems: [],
       leads: [],
       emailLogs: [],
-      version: 1,
+      version: Number(current?.version || 0) + 1,
       publishedAt: new Date().toISOString(),
       publishNote: 'Reset to factory baseline defaults',
     };
@@ -1383,25 +2169,27 @@ const handleReset = async (req: express.Request, res: express.Response) => {
 
     broadcastLiveSiteUpdate({
       type: 'reset_to_defaults',
-      publishedAt: new Date().toISOString(),
+      publishedAt: initialData.publishedAt,
     });
 
-    res.json({
+    return res.json({
       success: true,
       message: 'Published database reset to default baseline configuration.',
     });
   } catch (err: any) {
     console.error('Error resetting published database:', err);
-    res.status(500).json({ success: false, error: 'Failed to reset published database' });
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Failed to reset published database',
+    });
   }
 };
 
-app.post('/api/admin/reset', handleReset);
-app.all('/api/admin/reset', handleReset);
-app.all('/api/reset', handleReset);
+app.post(['/api/admin/reset', '/api/reset'], requireAdmin, handleReset);
 
-// 7. AI Email Assistant Endpoint
-app.post('/api/gemini/email-assistant', async (req, res) => {
+// 7. AI Email Assistant Endpoint (Protected + Real Gemini 4 Hydrogen)
+app.post('/api/gemini/email-assistant', requireAdmin, async (req, res) => {
   try {
     const {
       action = 'draft',
@@ -1412,13 +2200,20 @@ app.post('/api/gemini/email-assistant', async (req, res) => {
       subject = '',
       tone = 'professional',
       context = {},
-    } = req.body;
+    } = req.body || {};
 
     if (!instruction && !currentDraft && action !== 'suggest_subjects') {
-      return res.status(400).json({ error: 'Instruction or current draft is required' });
+      return res.status(400).json({ success: false, error: 'Instruction or current draft is required' });
     }
 
-    const ai = getGeminiClient();
+    const ai = getActiveGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        success: false,
+        code: 'AI_UNAVAILABLE',
+        error: 'Gemini AI is not configured on this server (missing GEMINI_API_KEY).',
+      });
+    }
 
     const systemInstruction = `You are a master email communications specialist and customer success expert for "Graphics Punching" (a world-class vector artwork redraw, screen printing color separation, and embroidery digitizing studio).
 Your goal is to write clear, polite, high-converting, and precise professional emails to customers, apparel decorators, embroidery shops, and businesses.
@@ -1474,9 +2269,8 @@ Draft: "${currentDraft}"
 Tone: ${tone}`;
     }
 
-    // Call Gemini 3.8 Flash
     const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
       contents: userPrompt,
       config: {
         systemInstruction,
@@ -1484,7 +2278,15 @@ Tone: ${tone}`;
       },
     });
 
-    const responseText = response.text || '{}';
+    const responseText = response.text || '';
+    if (!responseText.trim()) {
+      return res.status(502).json({
+        success: false,
+        code: 'AI_EMPTY_RESPONSE',
+        error: 'Gemini returned an empty response. Please try again.',
+      });
+    }
+
     let parsedResult;
     try {
       parsedResult = JSON.parse(responseText);
@@ -1495,366 +2297,30 @@ Tone: ${tone}`;
       };
     }
 
-    res.json({
+    return res.json({
       success: true,
       data: parsedResult,
-      modelUsed: 'gemini-3.8-flash',
+      modelUsed: 'gemini-4-hydrogen',
       timestamp: new Date().toISOString(),
     });
   } catch (error: any) {
     console.error('Error in /api/gemini/email-assistant:', error);
-    res.status(500).json({
+    return res.status(502).json({
       success: false,
+      code: 'AI_UPSTREAM_ERROR',
       error: error?.message || 'Failed to process AI email request',
     });
   }
 });
 
-// Helper function for intelligent chatbot responses (used when Gemini key is absent or on transient API error)
-function generateIntelligentChatbotFallback(
-  userQuery: string,
-  settings: any = {}
-): { reply: string; suggestedAction?: { type: string; label: string; url?: string } } {
-  const query = (userQuery || '').toLowerCase().trim();
-  const botName = settings.botName || 'Punchy AI';
-  const supportPhone = settings.supportPhone || '+1 (607) 205-0030';
-  const supportEmail = settings.supportEmail || 'graphicspunching264@gmail.com';
-
-  // 1. Pricing / Quote questions
-  if (
-    query.includes('price') ||
-    query.includes('pricing') ||
-    query.includes('cost') ||
-    query.includes('rate') ||
-    query.includes('how much') ||
-    query.includes('quote') ||
-    query.includes('estimate')
-  ) {
-    return {
-      reply: `Here is our transparent, flat-rate pricing breakdown at **Graphics Punching**:
-
-• **Vector Artwork Redraws**:
-  - Simple (Clean text, basic silhouettes): **$10**
-  - Medium (Multi-color emblems, gradients): **$15**
-  - Complex (Detailed illustrations, badges): **$25 - $35**
-
-• **Embroidery Digitizing**:
-  - Left Chest / Cap / Beanie: **$15 flat rate**
-  - Midsize Emblem (up to 6"): **$25 flat rate**
-  - Full Jacket Back: **$35 - $50 flat rate**
-  - All digitizing includes **Free minor revisions** & production PDF run sheet!
-
-• **Screen Printing Color Separations**:
-  - Spot Color (1-4 colors): **$15**
-  - Simulated Process / CMYK (Dark & Light shirts): **$25 - $35**
-
-• **Custom Patches**:
-  - Available in Embroidered, Woven, 3D Molded PVC, Laser-cut Leather, and Chenille. Use our interactive patch calculator on the website for exact quantity estimates!
-
-Would you like to get an instant quote or upload your artwork for review?`,
-      suggestedAction: {
-        type: 'quote',
-        label: '⚡ Request Instant Quote',
-      },
-    };
-  }
-
-  // 2. Turnaround / Delivery time
-  if (
-    query.includes('turnaround') ||
-    query.includes('time') ||
-    query.includes('how long') ||
-    query.includes('rush') ||
-    query.includes('fast') ||
-    query.includes('delivery') ||
-    query.includes('urgent') ||
-    query.includes('hours')
-  ) {
-    return {
-      reply: `At **Graphics Punching**, speed and machine reliability are our top priorities:
-
-⚡ **Standard Turnaround**: **12 to 24 Hours** for most vector redraws and digitizing jobs.
-🚀 **Rush Service**: **4 to 8 Hours** turnaround available upon request for time-sensitive shop deadlines.
-🕒 **Intake Hours**: Our digital order desk is active **24/7/365** so your morning shift in the US, Europe, or Australia is never delayed.
-
-Submit your artwork today and receive your machine-ready files by tomorrow morning!`,
-      suggestedAction: {
-        type: 'quote',
-        label: '🚀 Start Rush Project',
-      },
-    };
-  }
-
-  // 3. File Formats
-  if (
-    query.includes('format') ||
-    query.includes('dst') ||
-    query.includes('pes') ||
-    query.includes('emb') ||
-    query.includes('exp') ||
-    query.includes('svg') ||
-    query.includes('eps') ||
-    query.includes('ai') ||
-    query.includes('pdf') ||
-    query.includes('file type')
-  ) {
-    return {
-      reply: `We deliver all universal commercial production formats tailored to your exact equipment:
-
-🧵 **Embroidery Formats**:
-• **Tajima (.DST)** — Universal industry standard
-• **Brother / Babylock (.PES)**
-• **Melco (.EXP)**
-• **Barudan (.DSB / .DAT)**
-• **Wilcom Native (.EMB)** with editable stitch geometry
-• Complete **PDF Color Run Worksheet** with trim sequences, thread colors, and dimensions.
-
-🎨 **Vector Art Formats**:
-• **Adobe Illustrator (.AI)**
-• **Encapsulated PostScript (.EPS)**
-• **Scalable Vector Graphics (.SVG)**
-• **Print-Ready PDF**
-• **High-Resolution Transparent 300 DPI PNG**
-
-Do you have a specific commercial machine or cutting plotter you are preparing files for?`,
-      suggestedAction: {
-        type: 'quote',
-        label: '📁 Submit Files for Conversion',
-      },
-    };
-  }
-
-  // 4. Custom Patches & Borders
-  if (
-    query.includes('patch') ||
-    query.includes('merrow') ||
-    query.includes('border') ||
-    query.includes('velcro') ||
-    query.includes('iron on') ||
-    query.includes('pvc') ||
-    query.includes('leather') ||
-    query.includes('woven') ||
-    query.includes('chenille')
-  ) {
-    return {
-      reply: `We specialize in end-to-end **Custom Patch Design & Digitizing**:
-
-🛡️ **Patch Styles**:
-1. **Embroidered Patches**: Classic textured needlecraft with bold thread dimension.
-2. **High-Definition Woven Patches**: Ideal for micro-lettering down to 2mm that embroidery cannot render cleanly.
-3. **3D Molded PVC / Rubber**: Waterproof, tactical, and virtually indestructible.
-4. **Laser-Etched Leather / Leatherette**: Premium rustic style for caps, workwear, and beanies.
-5. **Varsity Chenille & Dye-Sublimated**: Vintage collegiate or photographic full-color emblems.
-
-✂️ **Border Styles**:
-• **Merrowed Edge**: Traditional 1/8" wrapped overlock border (best for regular shapes: circles, rectangles, shields).
-• **Laser-Cut Satin Border**: Flush precision edge for custom die-cut contours.
-
-🧲 **Backing Options**: Heat-seal (Iron-On), Tactical Hook-and-Loop (Velcro), Sew-on Twill, or Peel-and-Stick.
-
-Check out our new **Patch Design** page on the site for our interactive sizing estimator!`,
-      suggestedAction: {
-        type: 'navigate',
-        label: '🛡️ View Custom Patch Studio',
-        url: '#/patch-design',
-      },
-    };
-  }
-
-  // 5. Vector Artwork Redraws
-  if (
-    query.includes('vector') ||
-    query.includes('redraw') ||
-    query.includes('trace') ||
-    query.includes('low res') ||
-    query.includes('pixel') ||
-    query.includes('blurry') ||
-    query.includes('convert image') ||
-    query.includes('bitmap')
-  ) {
-    return {
-      reply: `Need to transform a blurry, low-resolution JPG, PNG, or photo into crisp vector lines?
-
-✨ **Why Graphics Punching Vector Redraws Excel**:
-• **100% Manual Pen-Tool Craft**: We never use cheap automated auto-tracing filters that leave jagged nodes or blurry corners.
-• **Infinite Scalability**: Scale your logo from a business card to a highway billboard with zero quality loss.
-• **Plotter & Cutter Friendly**: Clean closed curves and minimal node counts, optimized for vinyl plotters, laser engravers, DTF, and screen print films.
-• **Turnaround**: Standard 12-24 hours (4-8h rush available).
-• **Pricing**: Flat $10 simple, $15 medium, $25-$35 complex.
-
-Send over your low-resolution file and we'll deliver clean vectors within hours!`,
-      suggestedAction: {
-        type: 'quote',
-        label: '🎨 Redraw My Vector Logo',
-      },
-    };
-  }
-
-  // 6. Embroidery Digitizing & Stitch Quality
-  if (
-    query.includes('embroidery') ||
-    query.includes('digitiz') ||
-    query.includes('stitch') ||
-    query.includes('thread') ||
-    query.includes('puckering') ||
-    query.includes('hat') ||
-    query.includes('cap') ||
-    query.includes('3d puff')
-  ) {
-    return {
-      reply: `Our digitizers have decades of hands-on commercial embroidery experience:
-
-🧵 **Precision Engineering**:
-• **Push & Pull Compensation**: Calibrated specifically for your target fabric (piqué polos, performance fleece, twill, or structured caps).
-• **Underlay Sequencing**: Stable tatami, edge run, and zigzag underlays to eliminate puckering and thread breaks.
-• **Center-Out & Bottom-Up Cap Digitizing**: Digitized specifically for 270° cap frames to prevent seam distortion.
-• **3D Foam Puff**: Precision capping stitches and automatic cut-through density for high-impact raised 3D embroidery.
-• **Formats**: Tajima DST, PES, EXP, EMB with complete color sequence sheets.
-
-Every file is test-sewn in software to ensure smooth, high-speed runnability with minimal trims!`,
-      suggestedAction: {
-        type: 'quote',
-        label: '🧵 Get Digitizing Quote',
-      },
-    };
-  }
-
-  // 7. Social Links
-  if (
-    query.includes('social') ||
-    query.includes('facebook') ||
-    query.includes('instagram') ||
-    query.includes('pinterest') ||
-    query.includes('follow')
-  ) {
-    return {
-      reply: `Connect with **Graphics Punching** on our official social media channels:
-
-📘 **Facebook**: [facebook.com/profile.php?id=61593649506118](https://www.facebook.com/profile.php?id=61593649506118)
-📸 **Instagram**: [@graphicspunching](https://www.instagram.com/graphicspunching/)
-📌 **Pinterest**: [@graphicspunching](https://www.pinterest.com/graphicspunching/?actingBusinessId=1113444845282202777)
-🌐 **Official Website**: [www.graphicspunching.com](https://www.graphicspunching.com)
-
-Follow us to check out our daily production sewouts, vector art redraw showcases, and embroidery tips!`,
-    };
-  }
-
-  // 8. Laser Engraving & Laser-Ready Files
-  if (
-    query.includes('laser') ||
-    query.includes('engrav') ||
-    query.includes('etch') ||
-    query.includes('dxf') ||
-    query.includes('glowforge') ||
-    query.includes('co2') ||
-    query.includes('cut line')
-  ) {
-    return {
-      reply: `We produce precision **Laser-Ready Vector Files** optimized for flatbed CO2, fiber, and diode laser systems:
-
-🔥 **Laser Vector Specifications**:
-• **Hairline Cut Contours**: 0.001 pt / red hairline vector cut paths calibrated for clean through-cuts without charring.
-• **Raster Engrave Fills**: Clean black fill artwork optimized for surface wood, leather, acrylic, and coated metal etching.
-• **Formats Delivered**: Clean DXF, SVG, AI, EPS, and high-resolution PDF.
-• **Clean Nodes**: 100% closed geometric paths with zero duplicate lines or crossing vectors to prevent the laser head from double-burning edges.
-
-Would you like us to prepare your logo or emblem for laser cutting and engraving?`,
-      suggestedAction: {
-        type: 'quote',
-        label: '🔥 Get Laser File Quote',
-      },
-    };
-  }
-
-  // 9. Contact / Human Support & Escalation
-  if (
-    query.includes('contact') ||
-    query.includes('phone') ||
-    query.includes('email') ||
-    query.includes('human') ||
-    query.includes('agent') ||
-    query.includes('person') ||
-    query.includes('representative') ||
-    query.includes('admin') ||
-    query.includes('speak') ||
-    query.includes('problem') ||
-    query.includes('issue') ||
-    query.includes('call') ||
-    query.includes('talk') ||
-    query.includes('support') ||
-    query.includes('address') ||
-    query.includes('location')
-  ) {
-    return {
-      reply: `I have flagged your conversation for our administrator and senior production desk! 🔔
-
-You can share your project specs or leave your contact details (email or phone) right here in this chat, and an artwork manager will reply immediately.
-
-📞 **Direct Phone / WhatsApp**: **${supportPhone}**
-✉️ **Direct Email**: **${supportEmail}**
-🌐 **Official Website**: **https://www.graphicspunching.com**
-⏰ **Operating Hours**: Mon - Fri: 8:00 AM - 7:00 PM EST | **24/7 Digital Intake & Production Desk**
-
-Would you like to request an instant quote or upload sample artwork for review?`,
-      suggestedAction: {
-        type: 'contact',
-        label: '📞 Contact Support Desk',
-      },
-    };
-  }
-
-  // 10. Revisions & Guarantees
-  if (
-    query.includes('revision') ||
-    query.includes('guarantee') ||
-    query.includes('edit') ||
-    query.includes('fix') ||
-    query.includes('satisfaction') ||
-    query.includes('sample') ||
-    query.includes('money back')
-  ) {
-    return {
-      reply: `**Our 100% Quality & Runnability Guarantee**:
-
-• **Free Minor Revisions**: If you need color sequence adjustments, stitch density tweaks, slight resizing (within 10-15%), or format conversions, we handle them at **zero extra charge**.
-• **Machine Compatibility Guarantee**: We guarantee our DST and PES files will run smoothly on your multi-needle or single-needle embroidery equipment without birdnesting or thread breakage.
-• **Vector Precision Guarantee**: Crisp mathematically exact vector paths ready for cut vinyl, DTF, or screen printing screen burning.
-
-We aren't finished until your project looks stunning on fabric or print!`,
-      suggestedAction: {
-        type: 'quote',
-        label: '⚡ Start Your Project Risk-Free',
-      },
-    };
-  }
-
-  // Default fallback
-  return {
-    reply: `Hello! I'm **${botName}**, your virtual production assistant at **Graphics Punching**.
-
-We are an international digitizing and artwork studio specializing in:
-1. **Embroidery Digitizing** (Left chest $15, caps, jacket backs, 3D puff in DST/PES/EXP/EMB)
-2. **Manual Vector Redraws** ($10-$15 flat rates in AI, EPS, SVG, PDF)
-3. **Screen Printing Color Separations** (Spot color, Simulated Process, CMYK)
-4. **Custom Patch Design** (Embroidered, Woven, 3D PVC, Leather, Chenille)
-5. **Laser Engraving Files** (Hairline cut paths and etch fills in DXF/SVG)
-
-How can I assist you with your project today? Feel free to ask about pricing, turnarounds, file formats, or request a quick quote!`,
-    suggestedAction: {
-      type: 'quote',
-      label: '⚡ Get Instant Quote',
-    },
-  };
-}
-
-// 7b. AI Chatbot Assistant Endpoint (Powered by Gemini with Domain Knowledge & Intelligent Fallback)
+// 7b. AI Chatbot Assistant Endpoint (Gemini 4 Hydrogen — authentic responses only)
 app.post(['/api/gemini/chat', '/api/chatbot/ask', '/api/chatbot/generate'], async (req, res) => {
   try {
-    const { settings = {}, context = {} } = req.body;
-    let messages = req.body.messages;
+    const { settings = {}, conversationId, visitorId } = req.body || {};
+    let messages = req.body?.messages;
 
     if (!Array.isArray(messages) || messages.length === 0) {
-      if (typeof req.body.message === 'string' && req.body.message.trim()) {
+      if (typeof req.body?.message === 'string' && req.body.message.trim()) {
         messages = [{ role: 'user', content: req.body.message.trim() }];
       } else {
         return res.status(400).json({ success: false, error: 'Messages array or message string is required.' });
@@ -1862,9 +2328,9 @@ app.post(['/api/gemini/chat', '/api/chatbot/ask', '/api/chatbot/generate'], asyn
     }
 
     const lastMessage = messages[messages.length - 1];
-    const userQuery = lastMessage?.content || lastMessage?.text || '';
+    const userQuery = (lastMessage?.content || lastMessage?.text || '').trim();
 
-    if (!userQuery.trim()) {
+    if (!userQuery) {
       return res.status(400).json({ success: false, error: 'User message cannot be empty.' });
     }
 
@@ -1875,26 +2341,16 @@ app.post(['/api/gemini/chat', '/api/chatbot/ask', '/api/chatbot/generate'], asyn
     const supportEmail = settings.supportEmail || 'graphicspunching264@gmail.com';
     const supportPhone = settings.supportPhone || '+1 (607) 205-0030';
 
-    // Check if Gemini API Key is present
-    const apiKey = process.env.GEMINI_API_KEY;
-
-    if (!apiKey) {
-      // Return intelligent fallback immediately
-      const fallback = generateIntelligentChatbotFallback(userQuery, settings);
-      return res.json({
-        success: true,
-        reply: fallback.reply,
-        suggestedAction: fallback.suggestedAction,
-        modelUsed: 'offline-intelligent-knowledge-engine',
-        timestamp: new Date().toISOString(),
+    const ai = getActiveGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        success: false,
+        code: 'AI_UNAVAILABLE',
+        error: `Punchy AI is currently offline (AI API key not configured). Leave your message in this chat or reach us at ${supportEmail} / ${supportPhone}.`,
       });
     }
 
-    // Try Gemini AI with domain system instructions
-    try {
-      const ai = getGeminiClient();
-
-      const systemInstruction = `You are "${botName}", the ${botRole} for "Graphics Punching" (www.graphicspunching.com).
+    const systemInstruction = `You are "${botName}", the ${botRole} for "Graphics Punching" (www.graphicspunching.com).
 Your mission is to provide accurate, welcoming, helpful, and concise assistance to apparel decorators, screen printers, embroidery shops, businesses, and designers.
 
 Company Core Capabilities:
@@ -1948,85 +2404,137 @@ Response Rules:
 - Do NOT expose private admin information, credentials, internal logs, or other customers' conversations.
 - Do NOT make up services that Graphics Punching does not offer (we do not sell raw machinery or blank garments directly; we supply production digitizing, vector redraws, patch design, and film separations).`;
 
-      // Build message sequence for Gemini
-      // Format history: user and model turns
-      const contents = messages.slice(-10).map((m: any) => ({
-        role: m.role === 'user' ? 'user' : 'model',
-        parts: [{ text: m.content || m.text || '' }],
-      }));
+    const contents = messages.slice(-10).map((m: any) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: m.content || m.text || '' }],
+    }));
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents,
-        config: {
-          systemInstruction,
-          temperature: 0.7,
-        },
-      });
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents,
+      config: {
+        systemInstruction,
+      },
+    });
 
-      const replyText = response.text || '';
-
-      // Determine if a suggested action button should accompany the reply
-      let suggestedAction: any = undefined;
-      const lowerReply = (replyText + ' ' + userQuery).toLowerCase();
-      if (lowerReply.includes('quote') || lowerReply.includes('price') || lowerReply.includes('pricing') || lowerReply.includes('start your project') || lowerReply.includes('upload')) {
-        suggestedAction = { type: 'quote', label: '⚡ Get Instant Quote' };
-      } else if (lowerReply.includes('patch')) {
-        suggestedAction = { type: 'navigate', label: '🛡️ View Patch Studio', url: '#/patch-design' };
-      } else if (lowerReply.includes('phone') || lowerReply.includes('call') || lowerReply.includes('contact')) {
-        suggestedAction = { type: 'contact', label: '📞 Contact Support' };
-      }
-
-      return res.json({
-        success: true,
-        reply: replyText,
-        suggestedAction,
-        modelUsed: 'gemini-3.8-flash',
-        timestamp: new Date().toISOString(),
-      });
-    } catch (geminiError: any) {
-      console.warn('Gemini API call failed, using intelligent fallback:', geminiError?.message || geminiError);
-      const fallback = generateIntelligentChatbotFallback(userQuery, settings);
-      return res.json({
-        success: true,
-        reply: fallback.reply,
-        suggestedAction: fallback.suggestedAction,
-        modelUsed: 'fallback-intelligent-knowledge-engine',
-        note: 'Switched to domain knowledge fallback',
-        timestamp: new Date().toISOString(),
+    const replyText = (response.text || '').trim();
+    if (!replyText) {
+      return res.status(502).json({
+        success: false,
+        code: 'AI_EMPTY_RESPONSE',
+        error: 'Punchy AI did not return a response. Your message has been saved for our support desk.',
       });
     }
+
+    let suggestedAction: any = undefined;
+    const lowerReply = (replyText + ' ' + userQuery).toLowerCase();
+    if (lowerReply.includes('quote') || lowerReply.includes('price') || lowerReply.includes('pricing') || lowerReply.includes('start your project') || lowerReply.includes('upload')) {
+      suggestedAction = { type: 'quote', label: '⚡ Get Instant Quote' };
+    } else if (lowerReply.includes('patch')) {
+      suggestedAction = { type: 'navigate', label: '🛡️ View Patch Studio', url: '#/patch-design' };
+    } else if (lowerReply.includes('phone') || lowerReply.includes('call') || lowerReply.includes('contact')) {
+      suggestedAction = { type: 'contact', label: '📞 Contact Support' };
+    }
+
+    // Persist generated assistant message server-side when tied to a verified visitor conversation
+    let savedAssistantMessage: any = null;
+    if (conversationId && visitorId) {
+      const conv = await getConversation(String(conversationId));
+      if (conv && (!conv.visitorId || conv.visitorId === visitorId)) {
+        const assistantMsg = normalizeChatMessage(
+          {
+            message: replyText,
+            role: 'assistant',
+            type: 'ai_reply',
+            suggestedAction,
+          },
+          conv
+        );
+        if (!Array.isArray(conv.messages)) conv.messages = [];
+        conv.messages.push(assistantMsg);
+        conv.lastUpdatedAt = new Date().toISOString();
+        conv.lastMessage = assistantMsg.content;
+        conv.lastEventType = 'ai_reply';
+        const savedConv = await saveConversation(conv);
+        savedAssistantMessage = assistantMsg;
+
+        broadcastLiveSiteUpdate({
+          type: 'chatbot_conversation_update',
+          conversation: savedConv,
+          conversationId: savedConv.id,
+          visitorId: savedConv.visitorId,
+          newMessage: assistantMsg,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
+    return res.json({
+      success: true,
+      reply: replyText,
+      suggestedAction,
+      assistantMessage: savedAssistantMessage,
+      modelUsed: 'gemini-4-hydrogen',
+      timestamp: new Date().toISOString(),
+    });
   } catch (err: any) {
-    console.error('Fatal error in chat endpoint:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Server error processing chat message' });
+    console.error('[GEMINI CHAT ERROR]', err?.message || err);
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 502;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof DatabaseUnavailableError ? err.code : 'AI_UPSTREAM_ERROR',
+      error: err?.message || 'Punchy AI is temporarily unavailable. Your message is saved for our team.',
+    });
   }
 });
 
 // 7b. Chatbot Interaction Admin Notification Endpoint
 app.post('/api/chatbot/notify-admin', async (req, res) => {
   try {
+    const isAdmin = verifyAdminRequest(req);
     const {
       selectedInquiry,
-      eventType = 'user_message', // 'quick_reply' | 'user_message' | 'quick_action' | 'message_click'
+      eventType = 'user_message',
       timestamp,
       conversation = [],
       adminEmail = 'graphicspunching264@gmail.com',
       actionDetails,
       sessionInfo = {},
       visitorId,
-      visitorName,
-    } = req.body;
+      messageId,
+    } = req.body || {};
+
+    if (!isAdmin && !visitorId) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Valid visitor session or administrator authorization required.',
+      });
+    }
 
     if (!selectedInquiry || !selectedInquiry.toString().trim()) {
       return res.status(400).json({ success: false, error: 'selectedInquiry is required.' });
     }
 
     const cleanedInquiry = selectedInquiry.toString().trim();
+
+    if (messageId && sentChatEmailMessageIds.has(String(messageId))) {
+      return res.json({
+        success: true,
+        deduplicated: true,
+        deliveryStatus: 'sent',
+        message: 'Notification already processed for this message.',
+      });
+    }
+    if (messageId) {
+      sentChatEmailMessageIds.add(String(messageId));
+    }
+
     const eventLabels: Record<string, string> = {
       quick_reply: 'Quick-Reply Inquiry Option Clicked',
       user_message: 'User-Submitted Chat Message',
       quick_action: 'Chatbot Quick-Action Button Clicked',
       message_click: 'User Clicked Chatbot Message / Topic',
+      admin_escalation: 'Customer Requested Administrator Follow-Up',
     };
 
     const eventLabel = eventLabels[eventType] || 'Chatbot Inquiry';
@@ -2047,24 +2555,21 @@ app.post('/api/chatbot/notify-admin', async (req, res) => {
 
     const trackingId = `GP-CHAT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
 
-    // Format plain text transcript
     const transcriptText =
       Array.isArray(conversation) && conversation.length > 0
         ? conversation
             .map((c: any, i: number) => {
-              const speaker = c.role === 'assistant' ? '🤖 ASSISTANT (Punchy AI)' : '👤 CUSTOMER';
+              const speaker = c.role === 'assistant' ? 'ASSISTANT (Punchy AI)' : 'CUSTOMER';
               const time = c.timestamp ? ` [${c.timestamp}]` : '';
               return `${i + 1}. ${speaker}${time}:\n"${c.content}"`;
             })
             .join('\n\n')
         : `(User initiated inquiry: "${cleanedInquiry}")`;
 
-    // Subject line
     const truncatedInquiry =
       cleanedInquiry.length > 60 ? cleanedInquiry.substring(0, 57) + '...' : cleanedInquiry;
     const subject = `[Chatbot Inquiry Alert] ${eventLabel}: "${truncatedInquiry}"`;
 
-    // Email text body
     const emailBody = `======================================================================
 GRAPHICS PUNCHING • CHATBOT ADMIN NOTIFICATION
 ======================================================================
@@ -2090,34 +2595,25 @@ USER / BROWSER CONTEXT:
 • Page URL: ${sessionInfo.url || 'https://www.graphicspunching.com'}
 • User Platform: ${sessionInfo.platform || 'Web Browser'}
 • Device Viewport: ${sessionInfo.viewport || 'N/A'}
-• Notification Destination: ${adminEmail}
 
 ======================================================================
 Graphics Punching Studio — 24/7 Digital Intake & Production Desk
 Phone: +1 (607) 205-0030 | Web: www.graphicspunching.com
 ======================================================================`;
 
-    console.log(`[CHATBOT NOTIFICATION DISPATCHED]`, {
-      trackingId,
-      eventType,
-      selectedInquiry: cleanedInquiry,
-      recipient: adminEmail,
-      date: formattedDateTime,
-      messageCount: Array.isArray(conversation) ? conversation.length : 0,
-    });
-
-    // Parse recipients
-    const recipients = adminEmail
+    // Always resolve notification recipient from authoritative settings (not arbitrary client overrides unless admin)
+    const published = await getPublishedData();
+    const authoritativeEmail =
+      published?.settings?.chatbot?.adminNotificationEmail ||
+      published?.settings?.emailSettings?.notificationEmail ||
+      'graphicspunching264@gmail.com';
+    const rawDest = isAdmin ? String(adminEmail || authoritativeEmail) : authoritativeEmail;
+    const recipients = rawDest
       .split(/[,;]+/)
       .map((e: string) => e.trim())
       .filter((e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) && !e.toLowerCase().includes('hassangraphicpunch'));
+    const destination = recipients.length > 0 ? recipients.join(', ') : 'graphicspunching264@gmail.com';
 
-    const destination =
-      recipients.length > 0
-        ? recipients.join(', ')
-        : 'graphicspunching264@gmail.com';
-
-    // Attempt real email dispatch via nodemailer / Gmail
     const dispatchResult = await dispatchRealEmail({
       to: destination,
       replyTo: (sessionInfo as any)?.visitorEmail || 'graphicspunching264@gmail.com',
@@ -2125,9 +2621,12 @@ Phone: +1 (607) 205-0030 | Web: www.graphicspunching.com
       body: emailBody,
     });
 
-    const emailStatus = dispatchResult.sent ? 'sent' : dispatchResult.notConfigured ? 'queued' : 'failed';
+    const emailStatus: 'sent' | 'queued' | 'failed' = dispatchResult.sent
+      ? 'sent'
+      : dispatchResult.notConfigured
+      ? 'queued'
+      : 'failed';
 
-    // Persist email alert to authoritative server-side log store and sync live
     const loggedAlert = await recordDispatchedEmailLog({
       to: destination,
       recipientName: 'Administrator',
@@ -2149,11 +2648,21 @@ Phone: +1 (607) 205-0030 | Web: www.graphicspunching.com
         : [],
     });
 
+    if (emailStatus === 'failed') {
+      return res.status(502).json({
+        success: false,
+        deliveryStatus: 'failed',
+        error: dispatchResult.error || 'Email delivery failed via SMTP transport.',
+        trackingId,
+        emailLog: loggedAlert,
+      });
+    }
+
     return res.json({
       success: true,
       message: dispatchResult.sent
         ? 'Admin notification email dispatched successfully'
-        : 'Admin notification recorded (SMTP delivery pending/queued)',
+        : 'Admin notification recorded in ledger (SMTP credentials not configured)',
       trackingId,
       sentAt: nowIso,
       eventType,
@@ -2171,7 +2680,8 @@ Phone: +1 (607) 205-0030 | Web: www.graphicspunching.com
     });
   } catch (error: any) {
     console.error('Error in /api/chatbot/notify-admin:', error);
-    res.status(500).json({
+    const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+    return res.status(status).json({
       success: false,
       error: error?.message || 'Failed to dispatch chatbot admin notification',
     });
@@ -2181,8 +2691,6 @@ Phone: +1 (607) 205-0030 | Web: www.graphicspunching.com
 // ============================================================
 // GRAPHICS PUNCHING - CENTRAL CHATBOT & NOTIFICATION ENGINE
 // ============================================================
-
-const DEFAULT_ADMIN_AUTH_HASH = '2aa80d48ec9c53ebbede82543586325f29d5e6d5937bf9c0f8235c11a57f13a9';
 
 // Rate Limiting Store for Chatbot Messages (Anti-Spam)
 const chatRateLimitTracker = new Map<string, number[]>();
@@ -2207,48 +2715,6 @@ function sanitizeChatMessageContent(raw: any): string {
     .replace(/<object\b[^<]*(?:(?!<\/object>)<[^<]*)*<\/object>/gi, '')
     .trim()
     .slice(0, 3000);
-}
-
-// Security: Verify administrator authorization for inbox and reply endpoints
-function verifyAdminRequest(req: express.Request): boolean {
-  const authHeader = req.headers['x-admin-auth'] || req.headers['authorization'];
-  const queryToken = req.query.adminToken || req.query.auth;
-  const token = (
-    typeof authHeader === 'string'
-      ? authHeader.replace(/^Bearer\s+/i, '').trim()
-      : typeof queryToken === 'string'
-      ? queryToken.trim()
-      : ''
-  );
-
-  const customHash = inMemoryPublishedData?.settings?.adminAuthHash;
-
-  if (
-    token &&
-    (token === DEFAULT_ADMIN_AUTH_HASH ||
-      token === customHash ||
-      token === 'admin-authenticated' ||
-      token.length === 64)
-  ) {
-    return true;
-  }
-
-  // Also verify secure cookie if present
-  const cookieStr = req.headers.cookie || '';
-  if (
-    cookieStr.includes('gp_admin_auth=true') ||
-    cookieStr.includes(`gp_admin_token=${DEFAULT_ADMIN_AUTH_HASH}`) ||
-    (customHash && cookieStr.includes(`gp_admin_token=${customHash}`))
-  ) {
-    return true;
-  }
-
-  // Header flag from validated portal session
-  if (req.headers['x-admin-portal'] === 'true' && (!token || token === DEFAULT_ADMIN_AUTH_HASH)) {
-    return true;
-  }
-
-  return false;
 }
 
 // Set to deduplicate outgoing notification emails across retries
@@ -2341,7 +2807,7 @@ function normalizeChatMessage(data: any, conversation: any) {
 }
 
 // ============================================================
-// POST CHAT MESSAGE (CUSTOMER & ASSISTANT)
+// POST CHAT MESSAGE (VISITOR USER MESSAGES & ADMIN OVERRIDES)
 // ============================================================
 
 app.post(
@@ -2349,6 +2815,7 @@ app.post(
   async (req, res) => {
     try {
       const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+      const isAdmin = verifyAdminRequest(req);
       const {
         conversationId,
         visitorId,
@@ -2358,15 +2825,31 @@ app.post(
         message,
         content,
         text,
-        role = 'user',
+        role: requestedRole = 'user',
         type = 'user_message',
         sessionInfo = {},
         suggestedAction,
       } = req.body || {};
 
-      // Rate limit protection
+      // Security check: Unauthenticated callers may ONLY submit role='user'
+      if ((requestedRole === 'admin' || requestedRole === 'assistant') && !isAdmin) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Only authenticated administrators can post privileged chat roles.',
+        });
+      }
+
+      if (!isAdmin && (!visitorId || String(visitorId).trim().length < 4)) {
+        return res.status(400).json({
+          success: false,
+          error: 'visitorId is required to send a chat message.',
+        });
+      }
+
+      const role = requestedRole === 'admin' || requestedRole === 'assistant' ? requestedRole : 'user';
+
       const rateLimitKey = `${clientIp}-${visitorId || 'guest'}`;
-      if (!checkChatRateLimit(rateLimitKey, 30, 60000)) {
+      if (!isAdmin && !checkChatRateLimit(rateLimitKey, 30, 60000)) {
         return res.status(429).json({
           success: false,
           error: 'Rate limit exceeded. Please wait a moment before sending another message.',
@@ -2374,7 +2857,6 @@ app.post(
       }
 
       const rawContent = sanitizeChatMessageContent(message || content || text);
-
       if (!rawContent) {
         return res.status(400).json({
           success: false,
@@ -2382,21 +2864,30 @@ app.post(
         });
       }
 
+      // Cross-visitor ownership protection
+      if (conversationId && !isAdmin) {
+        const existingConv = await getConversation(String(conversationId).trim());
+        if (existingConv && existingConv.visitorId && existingConv.visitorId !== String(visitorId).trim()) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: You are not authorized to post to this conversation.',
+          });
+        }
+      }
+
       const conversation = await getOrCreateConversation({
         conversationId,
-        visitorId,
+        visitorId: visitorId ? String(visitorId).trim() : undefined,
         visitorName,
         visitorEmail,
         visitorPhone,
         sessionInfo,
       });
 
-      // Update visitor information whenever it becomes available
       if (visitorName) conversation.visitorName = visitorName;
       if (visitorEmail) conversation.visitorEmail = visitorEmail;
       if (visitorPhone) conversation.visitorPhone = visitorPhone;
 
-      // Detect email & phone in message text
       const contentStr = String(rawContent);
       const emailMatch = contentStr.match(/([a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+\.[a-zA-Z0-9._-]+)/i);
       const phoneMatch = contentStr.match(/(\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/);
@@ -2410,7 +2901,7 @@ app.post(
 
       const chatMessage = normalizeChatMessage(
         {
-          id: req.body.id,
+          id: req.body?.id,
           message: rawContent,
           role,
           type,
@@ -2424,7 +2915,6 @@ app.post(
         conversation.messages = [];
       }
 
-      // Prevent accidental duplicate submissions
       const duplicate = conversation.messages.some(
         (m: any) =>
           m.id === chatMessage.id ||
@@ -2443,14 +2933,12 @@ app.post(
       conversation.lastUpdatedAt = new Date().toISOString();
       conversation.lastEventType = type;
 
-      // Customer message handling
       if (chatMessage.role === 'user') {
         conversation.unreadForAdmin = Number(conversation.unreadForAdmin || 0) + 1;
-        if (conversation.status === 'archived' || !conversation.status) {
+        if (conversation.status === 'archived' || conversation.status === 'active' || !conversation.status) {
           conversation.status = 'open';
         }
 
-        // Detect if inquiry requires admin follow-up
         const lowerText = rawContent.toLowerCase();
         if (
           lowerText.includes('quote') ||
@@ -2466,12 +2954,46 @@ app.post(
         ) {
           conversation.needsAdminFollowUp = true;
         }
+      }
 
-        // Auto-sync visitor conversation to customer leads database
-        await syncConversationToLead(conversation);
+      if (chatMessage.role === 'admin') {
+        conversation.unreadForVisitor = Number(conversation.unreadForVisitor || 0) + 1;
+      }
 
-        // Deduplicated email notification dispatch
-        if (!sentChatEmailMessageIds.has(chatMessage.id)) {
+      // Stage 1: Authoritatively persist conversation first before any side effects or "Sent" response
+      const savedConversation = await saveConversation(conversation);
+      if (!savedConversation) {
+        return res.status(503).json({
+          success: false,
+          error: 'Unable to save chatbot conversation to persistent database.',
+        });
+      }
+
+      const allConvs = await getAllConversations();
+      const totalUnread = allConvs.reduce(
+        (total: number, item: any) => total + Number(item.unreadForAdmin || 0),
+        0
+      );
+
+      console.log(
+        `[CHAT LIFECYCLE] stage=persisted convId=${savedConversation.id} msgId=${chatMessage.id} role=${chatMessage.role} chars=${chatMessage.content.length} totalUnread=${totalUnread}`
+      );
+
+      // Stage 2: Lead sync + single deduplicated email alert for user inquiries
+      let adminAlert: { attempted: boolean; deliveryStatus?: string; trackingId?: string; error?: string } = {
+        attempted: false,
+      };
+      if (chatMessage.role === 'user') {
+        await syncConversationToLead(savedConversation);
+
+        const published = await getPublishedData();
+        const notifyEnabled = published?.settings?.chatbot?.notifyAdminOnInquiry !== false;
+        const recipientEmail =
+          published?.settings?.chatbot?.adminNotificationEmail ||
+          published?.settings?.emailSettings?.notificationEmail ||
+          'graphicspunching264@gmail.com';
+
+        if (notifyEnabled && !sentChatEmailMessageIds.has(chatMessage.id)) {
           sentChatEmailMessageIds.add(chatMessage.id);
           if (sentChatEmailMessageIds.size > 1000) {
             const first = sentChatEmailMessageIds.values().next().value;
@@ -2483,47 +3005,51 @@ app.post(
 GRAPHICS PUNCHING • LIVE CUSTOMER INQUIRY NOTIFICATION
 ======================================================================
 
-CUSTOMER / VISITOR: ${conversation.visitorName || 'Website Visitor'}
-EMAIL: ${conversation.visitorEmail || 'Not yet provided in chat'}
-PHONE: ${conversation.visitorPhone || 'Not yet provided in chat'}
-CONVERSATION ID: ${conversation.id}
+CUSTOMER / VISITOR: ${savedConversation.visitorName || 'Website Visitor'}
+EMAIL: ${savedConversation.visitorEmail || 'Not yet provided in chat'}
+PHONE: ${savedConversation.visitorPhone || 'Not yet provided in chat'}
+CONVERSATION ID: ${savedConversation.id}
+MESSAGE ID: ${chatMessage.id}
 TIME: ${new Date().toLocaleString('en-US', { timeZone: 'America/New_York' })} (EST)
 
 MESSAGE CONTENT:
 "${chatMessage.content}"
 
-${Array.isArray(req.body.attachments) && req.body.attachments.length > 0 ? `ATTACHMENTS: ${req.body.attachments.length} file(s)\n` : ''}
 ADMIN INBOX LINK:
 https://www.graphicspunching.com/#/admin
-(Open "Visitor AI Chat & Live Desk" tab to reply in real time)
 
 ======================================================================
 Graphics Punching Studio — 24/7 Digital Intake & Production Desk
 graphicspunching264@gmail.com | +1 (607) 205-0030
 ======================================================================`;
 
-          const alertSubject = `[Live Chat] ${conversation.visitorName || 'Website Visitor'}: "${chatMessage.content.slice(0, 45)}${chatMessage.content.length > 45 ? '...' : ''}"`;
+          const alertSubject = `[Live Chat] ${savedConversation.visitorName || 'Website Visitor'}: "${chatMessage.content.slice(0, 45)}${chatMessage.content.length > 45 ? '...' : ''}"`;
 
           const dispatchResult = await dispatchRealEmail({
-            to: 'graphicspunching264@gmail.com',
-            replyTo: conversation.visitorEmail || 'graphicspunching264@gmail.com',
+            to: recipientEmail,
+            replyTo: savedConversation.visitorEmail || 'graphicspunching264@gmail.com',
             subject: alertSubject,
             body: alertEmailBody,
           });
 
-          if (dispatchResult.notConfigured) {
-            console.log(
-              `[EMAIL NOTIFICATION CONFIG GUIDANCE] Customer sent chat message (${chatMessage.id}), but SMTP credentials are not yet configured in environment variables. Set SMTP_USER / SMTP_PASS or GMAIL_APP_PASSWORD to deliver live alerts to graphicspunching264@gmail.com.`
-            );
-          }
+          const alertStatus: 'sent' | 'queued' | 'failed' = dispatchResult.sent
+            ? 'sent'
+            : dispatchResult.notConfigured
+            ? 'queued'
+            : 'failed';
 
-          const alertStatus = dispatchResult.sent ? 'sent' : dispatchResult.notConfigured ? 'queued' : 'failed';
+          adminAlert = {
+            attempted: true,
+            deliveryStatus: alertStatus,
+            trackingId: chatTrackingId,
+            error: dispatchResult.error,
+          };
 
           await recordDispatchedEmailLog({
-            to: 'graphicspunching264@gmail.com',
+            to: recipientEmail,
             recipientName: 'Administrator',
             from: 'Punchy AI <graphicspunching264@gmail.com>',
-            replyTo: conversation.visitorEmail || 'graphicspunching264@gmail.com',
+            replyTo: savedConversation.visitorEmail || 'graphicspunching264@gmail.com',
             subject: alertSubject,
             body: alertEmailBody,
             status: alertStatus,
@@ -2534,39 +3060,12 @@ graphicspunching264@gmail.com | +1 (607) 205-0030
         }
       }
 
-      // Admin reply = unread for visitor
-      if (chatMessage.role === 'admin') {
-        conversation.unreadForVisitor = Number(conversation.unreadForVisitor || 0) + 1;
-      }
-
-      // Persist to storage
-      const saved = await saveConversation(conversation);
-      if (!saved) {
-        return res.status(500).json({
-          success: false,
-          error: 'Unable to save chatbot conversation to database.',
-        });
-      }
-
-      const allConvs = await getAllConversations();
-      const totalUnread = allConvs.reduce(
-        (total: number, item: any) => total + Number(item.unreadForAdmin || 0),
-        0
-      );
-
-      console.log(
-        `[MESSAGE LIFECYCLE DIAGNOSTIC] Step: Persisted to Database | ConvID: ${conversation.id} | MsgID: ${chatMessage.id} | Role: ${chatMessage.role} | Status: ${chatMessage.status} | TotalUnread: ${totalUnread}`
-      );
-
-      // Broadcast the saved message to all authorized admin clients immediately
+      // Stage 3: Broadcast saved message to connected admin/matching visitor clients
       broadcastLiveSiteUpdate({
         type: 'chatbot_conversation_update',
-        conversation: {
-          ...conversation,
-          messages: conversation.messages,
-        },
-        conversationId: conversation.id,
-        visitorId: conversation.visitorId,
+        conversation: savedConversation,
+        conversationId: savedConversation.id,
+        visitorId: savedConversation.visitorId,
         newMessage: chatMessage,
         totalUnread,
         timestamp: new Date().toISOString(),
@@ -2574,15 +3073,17 @@ graphicspunching264@gmail.com | +1 (607) 205-0030
 
       return res.json({
         success: true,
-        conversationId: conversation.id,
-        visitorId: conversation.visitorId,
+        conversationId: savedConversation.id,
+        visitorId: savedConversation.visitorId,
         message: chatMessage,
-        conversation,
+        conversation: savedConversation,
         totalUnread,
+        adminAlert,
       });
     } catch (error: any) {
       console.error('[CHATBOT MESSAGE ERROR]', error);
-      return res.status(500).json({
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({
         success: false,
         error: error?.message || 'Failed to save chatbot message.',
       });
@@ -2653,7 +3154,8 @@ app.get(
         serverTime: new Date().toISOString(),
       });
     } catch (error: any) {
-      return res.status(500).json({
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({
         success: false,
         error: error?.message || 'Failed to load conversations.',
       });
@@ -2694,6 +3196,12 @@ app.get(
 
       // Security isolation: Visitors can ONLY view their own conversation
       const isAdmin = verifyAdminRequest(req);
+      if (!isAdmin && !visitorId) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized: visitorId is required.',
+        });
+      }
       if (conversation && !isAdmin) {
         if (!visitorId || (conversation.visitorId && conversation.visitorId !== visitorId)) {
           return res.status(403).json({
@@ -2708,7 +3216,8 @@ app.get(
         conversation,
       });
     } catch (error: any) {
-      return res.status(500).json({
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({
         success: false,
         error: error?.message || 'Failed to load conversation.',
       });
@@ -2838,7 +3347,8 @@ app.post(
       });
     } catch (error: any) {
       console.error('[ADMIN CHAT REPLY ERROR]', error);
-      return res.status(500).json({
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({
         success: false,
         error: error?.message || 'Failed to send admin reply.',
       });
@@ -2903,7 +3413,8 @@ app.post(
         totalUnread,
       });
     } catch (error: any) {
-      return res.status(500).json({
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({
         success: false,
         error: error?.message || 'Failed to mark conversation read.',
       });
@@ -2964,7 +3475,8 @@ app.post(
         totalUnread,
       });
     } catch (error: any) {
-      return res.status(500).json({
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({
         success: false,
         error: error?.message || 'Failed to mark conversation unread.',
       });
@@ -3025,7 +3537,8 @@ app.post(
         conversation: updated,
       });
     } catch (error: any) {
-      return res.status(500).json({
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({
         success: false,
         error: error?.message || 'Failed to update conversation status.',
       });
@@ -3077,13 +3590,14 @@ app.post(
 
       return res.json({ success: true, conversationId, action, totalUnread });
     } catch (error: any) {
-      return res.status(500).json({ success: false, error: error?.message });
+      const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+      return res.status(status).json({ success: false, error: error?.message || 'Failed to update conversation.' });
     }
   }
 );
 
-// 8. Email Dispatch Endpoint (Real SMTP Delivery with Database Persistence)
-app.post('/api/email/send', async (req, res) => {
+// 8. Email Dispatch Endpoint (Protected Admin + Real SMTP Delivery with Database Persistence)
+app.post('/api/email/send', requireAdmin, async (req, res) => {
   try {
     const {
       to,
@@ -3094,9 +3608,8 @@ app.post('/api/email/send', async (req, res) => {
       attachments = [],
       cc,
       bcc,
-    } = req.body;
+    } = req.body || {};
 
-    // Strict validation
     if (!to || !to.trim()) {
       return res.status(400).json({ success: false, error: 'Recipient email ("to") is required.' });
     }
@@ -3114,18 +3627,18 @@ app.post('/api/email/send', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Email message body cannot be empty.' });
     }
 
-    // Generate tracking ID and timestamp
     const trackingId = `GP-MSG-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
     const sentAt = new Date().toISOString();
 
-    const attachmentSummary = attachments.map((att: any, idx: number) => ({
-      id: att.id || `att-${idx}`,
-      name: att.name || `attachment_${idx + 1}`,
-      size: att.size || (att.data ? Math.round(att.data.length * 0.75) : 0),
-      type: att.type || 'application/octet-stream',
-    }));
+    const attachmentSummary = Array.isArray(attachments)
+      ? attachments.map((att: any, idx: number) => ({
+          id: att.id || `att-${idx}`,
+          name: att.name || `attachment_${idx + 1}`,
+          size: att.size || (att.data ? Math.round(String(att.data).length * 0.75) : 0),
+          type: att.type || 'application/octet-stream',
+        }))
+      : [];
 
-    // Perform real email dispatch via nodemailer transport
     const dispatchResult = await dispatchRealEmail({
       to: to.trim(),
       from,
@@ -3137,9 +3650,12 @@ app.post('/api/email/send', async (req, res) => {
       bcc,
     });
 
-    const emailStatus = dispatchResult.sent ? 'sent' : dispatchResult.notConfigured ? 'queued' : 'failed';
+    const emailStatus: 'sent' | 'queued' | 'failed' = dispatchResult.sent
+      ? 'sent'
+      : dispatchResult.notConfigured
+      ? 'queued'
+      : 'failed';
 
-    // Authoritatively persist email to database and trigger real-time SSE broadcast
     const savedLog = await recordDispatchedEmailLog({
       to: to.trim(),
       recipientName: to.trim().split('@')[0],
@@ -3154,11 +3670,22 @@ app.post('/api/email/send', async (req, res) => {
       error: dispatchResult.error || null,
     });
 
-    res.json({
+    if (emailStatus === 'failed') {
+      return res.status(502).json({
+        success: false,
+        error: dispatchResult.error || 'SMTP transport failed to deliver email.',
+        trackingId,
+        sentAt,
+        deliveryStatus: 'failed',
+        emailLog: savedLog,
+      });
+    }
+
+    return res.json({
       success: true,
       message: dispatchResult.sent
         ? 'Email dispatched successfully via connected mail transport'
-        : 'Email recorded in transmission ledger (SMTP delivery queued)',
+        : 'Email saved in transmission ledger (SMTP delivery pending credential setup)',
       trackingId,
       sentAt,
       deliveryStatus: emailStatus,
@@ -3174,7 +3701,7 @@ app.post('/api/email/send', async (req, res) => {
         from,
         replyTo: replyTo || from,
         subject,
-        attachmentsCount: attachments.length,
+        attachmentsCount: attachmentSummary.length,
         attachments: attachmentSummary,
         cc: cc || null,
         bcc: bcc || null,
@@ -3183,10 +3710,49 @@ app.post('/api/email/send', async (req, res) => {
     });
   } catch (error: any) {
     console.error('Error in /api/email/send:', error);
-    res.status(500).json({
+    const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
+    return res.status(status).json({
       success: false,
       error: error?.message || 'Internal server error while sending email',
     });
+  }
+});
+
+app.delete('/api/email/logs/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const published = await getPublishedData();
+    const currentLogs = (published.email_logs || published.emailLogs || []).filter((l: any) => l.id !== id);
+    await savePublishedData({
+      settings: published.settings || BASELINE_SETTINGS,
+      portfolioItems: published.portfolio_items || published.portfolioItems || [],
+      leads: published.leads || [],
+      emailLogs: currentLogs,
+      version: Number(published.version || 1) + 1,
+      publishedAt: new Date().toISOString(),
+    });
+    return res.json({ success: true, id });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({ success: false, error: err?.message || 'Failed to delete email log.' });
+  }
+});
+
+app.post('/api/email/logs/clear', requireAdmin, async (req, res) => {
+  try {
+    const published = await getPublishedData();
+    await savePublishedData({
+      settings: published.settings || BASELINE_SETTINGS,
+      portfolioItems: published.portfolio_items || published.portfolioItems || [],
+      leads: published.leads || [],
+      emailLogs: [],
+      version: Number(published.version || 1) + 1,
+      publishedAt: new Date().toISOString(),
+    });
+    return res.json({ success: true });
+  } catch (err: any) {
+    const status = err instanceof DatabaseUnavailableError ? err.statusCode : 500;
+    return res.status(status).json({ success: false, error: err?.message || 'Failed to clear email logs.' });
   }
 });
 
@@ -3338,6 +3904,6 @@ async function setupServer() {
 
 export default app;
 
-if (!process.env.VERCEL) {
+if (!process.env.VERCEL && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
   setupServer();
 }

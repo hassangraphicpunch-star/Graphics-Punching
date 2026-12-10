@@ -248,7 +248,7 @@ export const VectorFilesPage: React.FC<VectorFilesPageProps> = ({ onOpenQuoteMod
         images={lightboxImages}
         currentIndex={lightboxIndex}
         onIndexChange={setLightboxIndex}
-        onOpenQuote={(title) => onOpenQuoteModal('vector-artwork', '', title)}
+        onOpenQuoteForProject={(title) => onOpenQuoteModal('vector-artwork', '', title)}
       />
 
       {/* Project Details Modal */}
