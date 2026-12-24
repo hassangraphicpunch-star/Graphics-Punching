@@ -55,17 +55,60 @@ export const WatermarkedPortfolioImage = forwardRef<HTMLImageElement, Watermarke
 
     // Synchronously check if the watermarked version is already in memory cache
     const initialCached = getCachedWatermarkedUrl(resolvedSrc, watermarkOptions);
+    const shouldDeferLoad = loading === 'lazy' && !initialCached;
 
-    const [watermarkedSrc, setWatermarkedSrc] = useState<string>(initialCached || resolvedSrc);
+    const TRANSPARENT_PIXEL =
+      'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+    const imgElRef = useRef<HTMLImageElement | null>(null);
+    const [isInView, setIsInView] = useState<boolean>(!shouldDeferLoad);
+    const [watermarkedSrc, setWatermarkedSrc] = useState<string>(
+      initialCached || (shouldDeferLoad ? TRANSPARENT_PIXEL : resolvedSrc)
+    );
     const [isWatermarking, setIsWatermarking] = useState<boolean>(!initialCached);
     const [hasError, setHasError] = useState<boolean>(false);
     const isMountedRef = useRef<boolean>(true);
     const retryCountRef = useRef<number>(0);
 
+    const setRefs = (node: HTMLImageElement | null) => {
+      imgElRef.current = node;
+      if (typeof ref === 'function') {
+        ref(node);
+      } else if (ref) {
+        (ref as React.MutableRefObject<HTMLImageElement | null>).current = node;
+      }
+    };
+
+    useEffect(() => {
+      if (isInView) return;
+      const el = imgElRef.current;
+      if (!el || typeof IntersectionObserver === 'undefined') {
+        setIsInView(true);
+        return;
+      }
+
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            setIsInView(true);
+            observer.disconnect();
+          }
+        },
+        { rootMargin: '250px' }
+      );
+
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, [isInView]);
+
     useEffect(() => {
       isMountedRef.current = true;
       retryCountRef.current = 0;
       setHasError(false);
+
+      if (!isInView) {
+        return;
+      }
 
       if (watermarkConfig?.enabled === false) {
         setWatermarkedSrc(resolvedSrc);
@@ -102,39 +145,25 @@ export const WatermarkedPortfolioImage = forwardRef<HTMLImageElement, Watermarke
         isCancelled = true;
         isMountedRef.current = false;
       };
-    }, [resolvedSrc, watermarkConfig?.text, watermarkConfig?.opacity, watermarkConfig?.enabled, watermarkConfig?.placement]);
+    }, [isInView, resolvedSrc, watermarkConfig?.text, watermarkConfig?.opacity, watermarkConfig?.enabled, watermarkConfig?.placement]);
 
     const handleContextMenu = (e: React.MouseEvent<HTMLImageElement>) => {
       // If watermarking hasn't finished baking into the src data URL yet,
       // prevent the browser from saving the raw original file and immediately trigger the watermarked download!
-      if (isWatermarking || watermarkedSrc === resolvedSrc) {
+      if (isWatermarking || watermarkedSrc === resolvedSrc || watermarkedSrc === TRANSPARENT_PIXEL) {
         e.preventDefault();
         downloadWatermarkedImage(resolvedSrc, title || alt, watermarkConfig?.text, watermarkOptions);
       }
     };
 
-    const handleImageError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
+    const handleImageError = () => {
       if (retryCountRef.current === 0) {
         retryCountRef.current++;
-        // First fallback: try direct raw resolved source if data-url failed
         if (watermarkedSrc !== resolvedSrc) {
           setWatermarkedSrc(resolvedSrc);
           return;
         }
-        // Try static asset route
-        const filename = resolvedSrc.split(/[/\\]/).pop();
-        if (filename) {
-          setWatermarkedSrc(`/assets/images/${filename}`);
-          return;
-        }
       } else if (retryCountRef.current === 1) {
-        retryCountRef.current++;
-        const filename = resolvedSrc.split(/[/\\]/).pop();
-        if (filename) {
-          setWatermarkedSrc(`/src/assets/images/${filename}`);
-          return;
-        }
-      } else if (retryCountRef.current === 2) {
         retryCountRef.current++;
         setWatermarkedSrc(getFallbackPortfolioImage());
         return;
@@ -144,12 +173,13 @@ export const WatermarkedPortfolioImage = forwardRef<HTMLImageElement, Watermarke
 
     return (
       <img
-        ref={ref}
+        ref={setRefs}
         src={watermarkedSrc}
         alt={alt}
         title={title || alt}
         referrerPolicy="no-referrer"
         loading={loading}
+        decoding="async"
         onContextMenu={handleContextMenu}
         onError={handleImageError}
         className={className}

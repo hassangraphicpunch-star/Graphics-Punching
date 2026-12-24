@@ -1,6 +1,5 @@
 import React from 'react';
-import brandLogo from '../assets/images/logo.png';
-import brandFavicon from '../assets/images/favicon.png';
+import brandLogo from '../assets/images/logo.webp';
 
 interface LogoProps {
   size?: 'sm' | 'md' | 'lg' | 'xl' | 'full' | 'nav' | 'footer';
@@ -16,7 +15,7 @@ export const Logo: React.FC<LogoProps> = ({
   className = '' 
 }) => {
   const primaryLogoSrc = brandLogo || '/logo.png';
-  const fallbackFaviconSrc = brandFavicon || '/favicon.png';
+  const fallbackFaviconSrc = '/favicon-192x192.png';
 
   const handleImageError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
     const target = e.currentTarget;
@@ -42,6 +41,9 @@ export const Logo: React.FC<LogoProps> = ({
             <img 
               src={primaryLogoSrc} 
               alt="Graphics Punching Official Logo" 
+              width={176}
+              height={176}
+              decoding="async"
               className="w-full h-full object-contain transform group-hover:scale-105 transition-transform duration-300"
               onError={handleImageError}
               loading="eager"
@@ -132,6 +134,9 @@ export const Logo: React.FC<LogoProps> = ({
           <img 
             src={primaryLogoSrc} 
             alt="Graphics Punching Logo" 
+            width={80}
+            height={80}
+            decoding="async"
             className="w-full h-full object-cover rounded-full"
             onError={handleImageError}
             loading="eager"

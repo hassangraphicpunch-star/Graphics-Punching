@@ -658,8 +658,11 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
     } catch {}
   }, []);
 
+  const unreadFetchInFlightRef = useRef<boolean>(false);
+
   const fetchUnreadChatCount = useCallback(async () => {
-    if (!isAdminAuthenticated) return;
+    if (!isAdminAuthenticated || unreadFetchInFlightRef.current) return;
+    unreadFetchInFlightRef.current = true;
     try {
       const res = await fetch('/api/chatbot/conversations?_t=' + Date.now(), {
         credentials: 'include',
@@ -704,7 +707,9 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
           }
         }
       }
-    } catch {}
+    } catch {} finally {
+      unreadFetchInFlightRef.current = false;
+    }
   }, [isAdminAuthenticated, playNotificationChime, triggerBrowserNotification, recordNotifiedId]);
 
   const markConversationReadLocally = useCallback(
@@ -863,15 +868,24 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
   }> => {
     const endpoint = isAdminAuthenticated ? '/api/admin/data' : '/api/site/data';
     try {
-      const res = await fetch(`${endpoint}?_t=${Date.now()}`, {
-        credentials: 'include',
-        cache: 'no-store',
-        headers: {
-          ...(isAdminAuthenticated ? getAdminAuthHeaders() : {}),
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          Pragma: 'no-cache',
-        },
-      });
+      const url = isAdminAuthenticated ? `${endpoint}?_t=${Date.now()}` : endpoint;
+      const res = await fetch(
+        url,
+        isAdminAuthenticated
+          ? {
+              credentials: 'include',
+              cache: 'no-store',
+              headers: {
+                ...getAdminAuthHeaders(),
+                'Cache-Control': 'no-cache, no-store, must-revalidate',
+                Pragma: 'no-cache',
+              },
+            }
+          : {
+              // Allow browser & Vercel CDN caching for public site configuration
+              credentials: 'omit',
+            }
+      );
 
       if (res.status === 401 && isAdminAuthenticated) {
         clearAdminSessionToken();
@@ -881,6 +895,9 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
 
       if (res.ok) {
         const json = await res.json();
+        if (json.realtimeMode === 'hybrid_polling') {
+          setServerRealtimeMode('hybrid_polling');
+        }
         const published = json.data || json;
         if (published && (published.settings || published.portfolioItems || json.success)) {
           applyPublishedPayload(published, json.publishedAt || published.publishedAt);
@@ -927,22 +944,42 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, []);
 
-  // Initial mount: verify session status + fetch public configuration + detect server realtime capability
+  const isAdminRouteActive = useCallback(() => {
+    if (typeof window === 'undefined') return false;
+    const rawHash = window.location.hash.replace(/^#\/?/, '').split('?')[0].replace(/^\/+|\/+$/g, '').toLowerCase();
+    const rawPath = window.location.pathname.split('?')[0].replace(/^\/+|\/+$/g, '').toLowerCase();
+    const aliases = ['admin', 'live-chat', 'chat', 'inbox', 'settings', 'email-chatbot', 'admin-portal', 'dashboard', 'login'];
+    return aliases.includes(rawHash) || rawHash.startsWith('admin/') || aliases.includes(rawPath) || rawPath.startsWith('admin/');
+  }, []);
+
+  // Initial mount: fetch public site data (which also carries realtimeMode) and only hit auth/status when relevant
   useEffect(() => {
-    refreshAuthStatus();
-    fetch('/api/health', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((h) => {
-        if (h?.realtimeMode === 'hybrid_polling') {
-          setServerRealtimeMode('hybrid_polling');
-        }
-      })
-      .catch(() => {});
+    const shouldCheckAuth = isAdminRouteActive() || Boolean(getAdminAuthToken());
+    if (shouldCheckAuth) {
+      refreshAuthStatus();
+    } else {
+      setAuthStatus((prev) => ({ ...prev, loading: false }));
+    }
 
     syncFromServer().finally(() => {
       isInitialServerFetchDone.current = true;
     });
-  }, [refreshAuthStatus, syncFromServer]);
+  }, [isAdminRouteActive, refreshAuthStatus, syncFromServer]);
+
+  // If a visitor navigates to the Admin Portal later in the same session, check auth status immediately
+  useEffect(() => {
+    const handleRouteCheck = () => {
+      if (isAdminRouteActive() && !isAdminAuthenticated) {
+        refreshAuthStatus();
+      }
+    };
+    window.addEventListener('hashchange', handleRouteCheck);
+    window.addEventListener('popstate', handleRouteCheck);
+    return () => {
+      window.removeEventListener('hashchange', handleRouteCheck);
+      window.removeEventListener('popstate', handleRouteCheck);
+    };
+  }, [isAdminRouteActive, isAdminAuthenticated, refreshAuthStatus]);
 
   // Load private CRM/email logs and unread count whenever admin authenticates
   useEffect(() => {
@@ -990,8 +1027,10 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
       if (!pollInterval) {
         fetchUnreadChatCount();
         pollInterval = setInterval(() => {
-          fetchUnreadChatCount();
-        }, 4000);
+          if (typeof document === 'undefined' || !document.hidden) {
+            fetchUnreadChatCount();
+          }
+        }, 12000);
       }
       // Background probe every 60s on persistent servers to restore SSE if network recovers
       if (serverRealtimeMode !== 'hybrid_polling' && !sseProbeInterval) {
@@ -1128,10 +1167,19 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
     };
 
     connectSse();
-    // Safety net: periodic CRM + inbox refresh every 15s even when SSE is connected
+    // Single visibility-aware safety net (skips when polling mode already handles refresh)
     const safetySyncInterval = setInterval(() => {
-      fetchUnreadChatCount();
-    }, 15000);
+      if (!pollInterval && (typeof document === 'undefined' || !document.hidden)) {
+        fetchUnreadChatCount();
+      }
+    }, 30000);
+
+    const handleVisibilityRefresh = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        fetchUnreadChatCount();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
 
     return () => {
       isMounted = false;
@@ -1144,6 +1192,7 @@ export const AdminSettingsProvider: React.FC<{ children: React.ReactNode }> = ({
       if (pollInterval) clearInterval(pollInterval);
       if (sseProbeInterval) clearInterval(sseProbeInterval);
       clearInterval(safetySyncInterval);
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
     };
   }, [
     isAdminAuthenticated,

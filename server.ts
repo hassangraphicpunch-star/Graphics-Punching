@@ -527,7 +527,37 @@ async function getPublishedData() {
   };
 }
 
+// Short-TTL in-memory cache for public read-only site payload (invalidated immediately on publish/reset)
+const PUBLIC_SITE_CACHE_TTL_MS = 30000;
+let publicSiteCache: { expiresAt: number; payload: any } | null = null;
+const publicReadRateTracker = new Map<string, number[]>();
+
+function isPublicReadRateLimited(ip: string, limit = 120, windowMs = 60000): boolean {
+  if (process.env.NODE_ENV === 'test') return false;
+  const now = Date.now();
+  const hits = (publicReadRateTracker.get(ip) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= limit) {
+    publicReadRateTracker.set(ip, hits);
+    return true;
+  }
+  hits.push(now);
+  publicReadRateTracker.set(ip, hits);
+  if (publicReadRateTracker.size > 2000) {
+    for (const [key, timestamps] of publicReadRateTracker.entries()) {
+      if (timestamps.every((t) => now - t >= windowMs)) {
+        publicReadRateTracker.delete(key);
+      }
+    }
+  }
+  return false;
+}
+
+function invalidatePublicSiteCache() {
+  publicSiteCache = null;
+}
+
 async function savePublishedData(data: any) {
+  invalidatePublicSiteCache();
   const normalized = {
     settings: data.settings,
     portfolioItems: data.portfolioItems || data.portfolio_items || [],
@@ -2227,6 +2257,7 @@ app.post('/api/admin/auth/confirm-reset', async (req, res) => {
 
 // 1. Health & Server Status check endpoint (with real DB validation)
 app.get('/api/health', async (req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=15, s-maxage=30, stale-while-revalidate=60');
   try {
     const published = await getPublishedData();
     return res.json({
@@ -2246,6 +2277,7 @@ app.get('/api/health', async (req, res) => {
       activeVisitorClients: Array.from(sseClientConnections).filter((c) => c.role === 'visitor').length,
     });
   } catch (err: any) {
+    res.setHeader('Cache-Control', 'no-store');
     const status = err instanceof DatabaseUnavailableError ? err.statusCode : 503;
     return res.status(status).json({
       status: 'error',
@@ -2259,19 +2291,47 @@ app.get('/api/health', async (req, res) => {
 
 // 2. Fetch Live Published Website Data (Public - NO leads, emailLogs, or credentials)
 app.get('/api/site/data', async (req, res) => {
+  const clientIp =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : req.ip) || 'unknown';
+  if (isPublicReadRateLimited(clientIp)) {
+    return res.status(429).json({
+      success: false,
+      error: 'Too many requests. Please slow down and try again shortly.',
+    });
+  }
+
   try {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Cache-Control', 'public, max-age=30, s-maxage=60, stale-while-revalidate=300');
+
+    const now = Date.now();
+    if (
+      process.env.NODE_ENV !== 'test' &&
+      publicSiteCache &&
+      publicSiteCache.expiresAt > now
+    ) {
+      return res.json(publicSiteCache.payload);
+    }
+
     const row = await getPublishedData();
     const data = sanitizePublicSitePayload(row);
-
-    return res.json({
+    const payload = {
       success: true,
       hasCustomData: true,
+      realtimeMode: process.env.VERCEL ? 'hybrid_polling' : 'sse',
       publishedAt: data.publishedAt,
       version: data.version,
       data,
-    });
+    };
+
+    if (process.env.NODE_ENV !== 'test') {
+      publicSiteCache = { expiresAt: now + PUBLIC_SITE_CACHE_TTL_MS, payload };
+    }
+
+    return res.json(payload);
   } catch (error: any) {
+    res.setHeader('Cache-Control', 'no-store');
     console.error('[SITE DATA ERROR]', error);
     const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
     return res.status(status).json({
@@ -2308,8 +2368,30 @@ app.get('/api/admin/data', requireAdmin, async (req, res) => {
 });
 
 app.get('/api/site/version', async (req, res) => {
+  const clientIp =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : req.ip) || 'unknown';
+  if (isPublicReadRateLimited(clientIp)) {
+    return res.status(429).json({
+      success: false,
+      error: 'Too many requests. Please slow down and try again shortly.',
+    });
+  }
+
   try {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Cache-Control', 'public, max-age=30, s-maxage=60, stale-while-revalidate=300');
+    if (
+      process.env.NODE_ENV !== 'test' &&
+      publicSiteCache &&
+      publicSiteCache.expiresAt > Date.now()
+    ) {
+      return res.json({
+        success: true,
+        version: publicSiteCache.payload.version || 1,
+        publishedAt: publicSiteCache.payload.publishedAt || null,
+      });
+    }
     const row = await getPublishedData();
     return res.json({
       success: true,
@@ -2317,6 +2399,7 @@ app.get('/api/site/version', async (req, res) => {
       publishedAt: row.published_at || row.publishedAt || null,
     });
   } catch (error: any) {
+    res.setHeader('Cache-Control', 'no-store');
     const status = error instanceof DatabaseUnavailableError ? error.statusCode : 500;
     return res.status(status).json({ success: false, error: error?.message });
   }
@@ -4282,7 +4365,7 @@ app.get(
       if (fs.existsSync(p)) {
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=2592000');
         if (filename.endsWith('.ico')) {
           res.setHeader('Content-Type', 'image/x-icon');
         } else if (filename.endsWith('.png')) {
@@ -4313,6 +4396,7 @@ app.get(['/:filename(*.jpg)', '/:filename(*.jpeg)', '/:filename(*.png)', '/:file
     if (fs.existsSync(candidatePath)) {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=2592000');
       return res.sendFile(candidatePath);
     }
   }
@@ -4331,7 +4415,8 @@ app.all('/api/*', (req, res) => {
 // Setup Vite middleware for development or serve dist in production
 async function setupServer() {
   if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
-    const { createServer: createViteServer } = await import('vite');
+    const viteModuleName = ['vi', 'te'].join('');
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ viteModuleName);
     const vite = await createViteServer({
       server: { middlewareMode: true, cors: true, hmr: false },
       appType: 'spa',

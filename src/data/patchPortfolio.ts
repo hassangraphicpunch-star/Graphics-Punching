@@ -1,3 +1,14 @@
+import embroideredPatchShowcase from '../assets/images/embroidered_patch_showcase_1793985372586.webp';
+import jacketPatchShowcase from '../assets/images/jacket_patch_showcase_1793985392750.webp';
+import capPatchShowcase from '../assets/images/cap_patch_showcase_1793985412116.webp';
+import backpackPatchShowcase from '../assets/images/backpack_patch_showcase_1793985413907.webp';
+import chenillePatchShowcase from '../assets/images/chenille_patch_showcase_1793985415782.webp';
+import pvcPatchShowcase from '../assets/images/pvc_patch_showcase_1793985416052.webp';
+import leatherPatchShowcase from '../assets/images/leather_patch_showcase_1793985436728.webp';
+import uniformPatchShowcase from '../assets/images/uniform_patch_showcase_1793985439364.webp';
+import hoodiePatchShowcase from '../assets/images/hoodie_patch_showcase_1793985439969.webp';
+import militaryPatchShowcase from '../assets/images/military_patch_showcase_1793985439509.webp';
+
 export interface PatchPortfolioItem {
   id: string;
   category: 
@@ -40,7 +51,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Gold & Crimson Tiger Crest',
     subtitle: 'High-Density Rayon Embroidery with Overlocked Merrowed Border',
     tag: '100% Embroidery',
-    image: '/src/assets/images/embroidered_patch_showcase_1793985372586.jpg',
+    image: embroideredPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Intricate dual-tone tatami underlay with raised satin needlework across facial whiskers and fangs, framed by a continuous gold overlocked merrow border.',
     standaloneDescription: 'LEFT: Standalone embroidered patch on crisp studio background highlighting vibrant Madeira rayon threads, multi-directional fill stitching, and heavy poly-cotton twill foundation.',
@@ -62,7 +73,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Shield Eagle Flight Emblem',
     subtitle: 'Heavy-Duty Trucker & Varsity Jacket Embroidery',
     tag: 'Denim & Varsity',
-    image: '/src/assets/images/jacket_patch_showcase_1793985392750.jpg',
+    image: jacketPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Classic heraldic eagle crest engineered with pull-compensated underlay to prevent fabric cupping on stiff outerwear materials.',
     standaloneDescription: 'LEFT: Complete standalone embroidered crest with sharp wing-feather layering, crisp lettering, and smooth satin border edge.',
@@ -84,7 +95,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Highland Summit Adventure',
     subtitle: 'Low-Profile Curved Cap & Snapback Embroidery',
     tag: 'Headwear Curved',
-    image: '/src/assets/images/cap_patch_showcase_1793985412116.jpg',
+    image: capPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Specially digitized from center-out to accommodate curved baseball cap clamping fixtures without distortion or needle breakage.',
     standaloneDescription: 'LEFT: Standalone circular outdoor emblem featuring sunburst mountain ridges, fine pine forest silhouettes, and crisp perimeter border.',
@@ -106,7 +117,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'North Compass Expedition',
     subtitle: 'Weather-Resistant Outdoor Gear Patch',
     tag: 'Outdoor Cordura',
-    image: '/src/assets/images/backpack_patch_showcase_1793985413907.jpg',
+    image: backpackPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Hexagonal geometry with bold cardinal needlework and high-contrast navigational markers built for extreme outdoor durability.',
     standaloneDescription: 'LEFT: Standalone geometric emblem with high stitch density, sharp compass points, and clean border finish.',
@@ -128,7 +139,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: "Varsity Gold & Royal 'B' Crest",
     subtitle: 'Authentic 3D Plush Felt Letterman Patch',
     tag: '3D Chenille Felt',
-    image: '/src/assets/images/chenille_patch_showcase_1793985415782.jpg',
+    image: chenillePatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Plush moss-stitch yarn loops layered onto heavy dual-layer felt base, framed by a tight chain-stitch border for classic collegiate charm.',
     standaloneDescription: 'LEFT: Standalone chenille varsity patch with tactile wool yarn loops, deep dimensional loft, and stiff double-felt edge.',
@@ -150,7 +161,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Tactical Wolf Morale Emblem',
     subtitle: '3D Molded All-Weather Polyvinyl Chloride',
     tag: '100% Waterproof PVC',
-    image: '/src/assets/images/pvc_patch_showcase_1793985416052.jpg',
+    image: pvcPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Sculpted 3D relief mold with recessed perimeter sewing ditch, engineered for all-weather tactical environments and zero fading.',
     standaloneDescription: 'LEFT: Standalone molded rubber patch displaying raised micro-detail relief, matte tactical finish, and clean recessed border channel.',
@@ -172,7 +183,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Laser-Etched Saddlehide Mountain',
     subtitle: 'Artisanal Debossed & Stitched Full-Grain Leather',
     tag: 'Artisan Leather',
-    image: '/src/assets/images/leather_patch_showcase_1793985436728.jpg',
+    image: leatherPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Laser-engraved vector relief with burned patina shading and pre-punched perimeter stitch holes for precision hat press application.',
     standaloneDescription: 'LEFT: Standalone saddle-tan genuine leather patch showcasing fine laser-burned mountain line art and natural steerhide grain.',
@@ -194,7 +205,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Metro Security Heraldic Shield',
     subtitle: 'High-Visibility Corporate & Municipal Uniform Insignia',
     tag: 'Official Uniform',
-    image: '/src/assets/images/uniform_patch_showcase_1793985439364.jpg',
+    image: uniformPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Compliant with law enforcement and corporate safety standards: high-contrast typography, sharp star points, and 100% thread coverage.',
     standaloneDescription: 'LEFT: Standalone police/security style shield crest with crisp lettering, metallic silver accents, and continuous merrowed border.',
@@ -216,7 +227,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Rebel Skull & Wild Rose',
     subtitle: 'Multi-Color Streetwear Heavyweight Fleece Embroidery',
     tag: 'Fleece Streetwear',
-    image: '/src/assets/images/hoodie_patch_showcase_1793985439969.jpg',
+    image: hoodiePatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Engineered for stretchy fleece garments with balanced stabilizing underlay to prevent fabric bunching during wash cycles.',
     standaloneDescription: 'LEFT: Standalone circular embroidered patch featuring detailed bone shading, crimson rose petals, and emerald botanical leaves.',
@@ -238,7 +249,7 @@ export const PATCH_PORTFOLIO_ITEMS: PatchPortfolioItem[] = [
     title: 'Special Ops Valkyrie Morale Shield',
     subtitle: 'Mil-Spec Camouflage Tactical Sleeve Emblem',
     tag: 'Mil-Spec Morale',
-    image: '/src/assets/images/military_patch_showcase_1793985439509.jpg',
+    image: militaryPatchShowcase,
     aspectRatio: '4:3',
     patchDesignNotes: 'Subdued tactical color palette (olive drab, tan, muted black) with laser-sealed borders designed for military combat apparel.',
     standaloneDescription: 'LEFT: Standalone military insignia with dagger motif, tactical wings, and ultra-dense fill stitching with subdued non-reflective thread.',

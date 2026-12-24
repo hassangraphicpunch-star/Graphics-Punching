@@ -11,6 +11,8 @@ import {
   CheckCircle2, Clock, Star, Maximize2, Scissors, Cpu
 } from 'lucide-react';
 import { PORTFOLIO_PROJECTS, PortfolioItem } from '../data/content';
+import beforeComparisonImg from '../assets/images/northeastern_utilities_vector_1787011793570.webp';
+import afterComparisonImg from '../assets/images/port_city_band_logo_1787082507709.webp';
 
 interface HomePageProps {
   onNavigate: (page: string) => void;
@@ -265,8 +267,8 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenQuoteModal
           {/* Interactive Before/After Comparison Slider */}
           <div className="mb-10 max-w-5xl mx-auto">
             <BeforeAfterSlider
-              beforeImage="/assets/images/northeastern_utilities_vector_1787011793570.jpg"
-              afterImage="/assets/images/port_city_band_logo_1787082507709.jpg"
+              beforeImage={beforeComparisonImg}
+              afterImage={afterComparisonImg}
               beforeLabel="Original Low-Res / Raw Bitmap"
               afterLabel="GP Calibrated Vector & Sewout Master"
               title="Interactive Quality Comparison: Raw Input vs. Production Master"

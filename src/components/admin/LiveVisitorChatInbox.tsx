@@ -83,6 +83,7 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const playedMessageIdsRef = useRef<Set<string>>(new Set());
   const deepLinkConvRef = useRef<string | null>(getDeepLinkConversationId());
+  const inFlightFetchRef = useRef<boolean>(false);
 
   // Play audio chime for incoming messages using Web Audio API
   const playChime = () => {
@@ -91,6 +92,8 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
 
   // Fetch all chat conversations from server with optional silent background mode
   const fetchConversations = async (isBackground = false) => {
+    if (inFlightFetchRef.current) return;
+    inFlightFetchRef.current = true;
     if (!isBackground && conversations.length === 0) {
       setIsLoading(true);
     }
@@ -165,18 +168,27 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
       console.warn('Error fetching chat conversations:', err);
       setFetchError(err?.message || 'Unable to reach conversation inbox API.');
     } finally {
+      inFlightFetchRef.current = false;
       if (!isBackground) {
         setIsLoading(false);
       }
     }
   };
 
-  // Initial load, hash deep-link watcher, and 3.5-second background polling fallback
+  // Initial load, hash deep-link watcher, and visibility-aware background polling fallback
   useEffect(() => {
     fetchConversations(false);
+    const pollMs = sseStatus === 'connected' ? 20000 : 10000;
     const interval = setInterval(() => {
-      fetchConversations(true);
-    }, 3500);
+      if (typeof document === 'undefined' || !document.hidden) {
+        fetchConversations(true);
+      }
+    }, pollMs);
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        fetchConversations(true);
+      }
+    };
     const handleHashChange = () => {
       const linked = getDeepLinkConversationId();
       if (linked) {
@@ -184,14 +196,16 @@ export const LiveVisitorChatInbox: React.FC<LiveVisitorChatInboxProps> = ({ onCo
         setSelectedConvId(linked);
       }
     };
+    document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('hashchange', handleHashChange);
     window.addEventListener('popstate', handleHashChange);
     return () => {
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('hashchange', handleHashChange);
       window.removeEventListener('popstate', handleHashChange);
     };
-  }, []);
+  }, [sseStatus]);
 
   // Listen to real-time events through centralized AdminSettingsContext stream
   useEffect(() => {

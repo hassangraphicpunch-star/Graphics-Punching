@@ -1,31 +1,31 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { TopContactBar } from './components/TopContactBar';
 import { Navbar } from './components/Navbar';
 import { Footer } from './components/Footer';
-import { QuoteModal } from './components/QuoteModal';
-import { AIChatbot } from './components/AIChatbot';
 import { SEOHead } from './components/SEOHead';
-import { AdminPortal } from './components/AdminPortal';
 import { AdminSettingsProvider, useWebsiteSettings } from './context/AdminSettingsContext';
 import { Eye, ArrowLeft } from 'lucide-react';
 
-// Dedicated Page Views
+// Eagerly load Home page for instant initial render
 import { HomePage } from './pages/HomePage';
-import { ServicesPage } from './pages/ServicesPage';
-import { PricingPage } from './pages/PricingPage';
-import { PortfolioPage } from './pages/PortfolioPage';
-import { VectorFilesPage } from './pages/VectorFilesPage';
-import { EmbroideryFilesPage } from './pages/EmbroideryFilesPage';
-import { ScreenPrintingFilesPage } from './pages/ScreenPrintingFilesPage';
-import { PatchDesignPage } from './pages/PatchDesignPage';
-import { PatchFilesPage } from './pages/PatchFilesPage';
-import { AboutPage } from './pages/AboutPage';
-import { HowItWorksPage } from './pages/HowItWorksPage';
-import { TestimonialsPage } from './pages/TestimonialsPage';
-import { FAQPage } from './pages/FAQPage';
-import { ContactPage } from './pages/ContactPage';
-import { PORTFOLIO_PROJECTS } from './data/content';
-import { preloadPortfolioWatermarks } from './utils/watermark';
+
+// Lazy-load secondary pages, admin portal, quote modal, and chatbot to slash initial bundle size
+const QuoteModal = lazy(() => import('./components/QuoteModal').then((m) => ({ default: m.QuoteModal })));
+const AIChatbot = lazy(() => import('./components/AIChatbot').then((m) => ({ default: m.AIChatbot })));
+const AdminPortal = lazy(() => import('./components/AdminPortal').then((m) => ({ default: m.AdminPortal })));
+const ServicesPage = lazy(() => import('./pages/ServicesPage').then((m) => ({ default: m.ServicesPage })));
+const PricingPage = lazy(() => import('./pages/PricingPage').then((m) => ({ default: m.PricingPage })));
+const PortfolioPage = lazy(() => import('./pages/PortfolioPage').then((m) => ({ default: m.PortfolioPage })));
+const VectorFilesPage = lazy(() => import('./pages/VectorFilesPage').then((m) => ({ default: m.VectorFilesPage })));
+const EmbroideryFilesPage = lazy(() => import('./pages/EmbroideryFilesPage').then((m) => ({ default: m.EmbroideryFilesPage })));
+const ScreenPrintingFilesPage = lazy(() => import('./pages/ScreenPrintingFilesPage').then((m) => ({ default: m.ScreenPrintingFilesPage })));
+const PatchDesignPage = lazy(() => import('./pages/PatchDesignPage').then((m) => ({ default: m.PatchDesignPage })));
+const PatchFilesPage = lazy(() => import('./pages/PatchFilesPage').then((m) => ({ default: m.PatchFilesPage })));
+const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
+const HowItWorksPage = lazy(() => import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })));
+const TestimonialsPage = lazy(() => import('./pages/TestimonialsPage').then((m) => ({ default: m.TestimonialsPage })));
+const FAQPage = lazy(() => import('./pages/FAQPage').then((m) => ({ default: m.FAQPage })));
+const ContactPage = lazy(() => import('./pages/ContactPage').then((m) => ({ default: m.ContactPage })));
 
 function resolveRouteFromUrl(): string {
   if (typeof window === 'undefined') return 'home';
@@ -106,15 +106,6 @@ function resolveRouteFromUrl(): string {
 function MainAppContent() {
   const { previewMode, togglePreviewMode, isAdminAuthenticated, settings } = useWebsiteSettings();
   const [currentPage, setCurrentPage] = useState<string>(resolveRouteFromUrl());
-
-  // Pre-generate watermarks into cache for instant right-click protection & lightning display
-  useEffect(() => {
-    preloadPortfolioWatermarks(PORTFOLIO_PROJECTS, {
-      watermarkText: settings.watermark?.text || 'GRAPHICS PUNCHING • PROOF',
-      opacity: settings.watermark?.opacity || 0.28,
-      placement: (settings.watermark?.placement || 'diagonal') as any,
-    });
-  }, [settings.watermark]);
 
   // Global Quote Modal State
   const [isQuoteModalOpen, setIsQuoteModalOpen] = useState(false);
@@ -217,7 +208,15 @@ function MainAppContent() {
 
       {/* ADMIN PORTAL VIEW */}
       {currentPage === 'admin' ? (
-        <AdminPortal />
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#050505] flex items-center justify-center text-zinc-400 text-sm font-semibold">
+              Loading Admin Portal...
+            </div>
+          }
+        >
+          <AdminPortal />
+        </Suspense>
       ) : (
         <>
           {/* 1. TOP CONTACT BAR */}
@@ -232,6 +231,13 @@ function MainAppContent() {
 
           {/* 3. DEDICATED INDEPENDENT PAGE VIEW */}
           <main className="flex-1">
+            <Suspense
+              fallback={
+                <div className="min-h-[60vh] bg-[#050505] flex items-center justify-center text-zinc-400 text-sm">
+                  Loading...
+                </div>
+              }
+            >
             {currentPage === 'home' && (
               <HomePage
                 onNavigate={navigateTo}
@@ -328,6 +334,7 @@ function MainAppContent() {
             {currentPage === 'contact' && (
               <ContactPage />
             )}
+            </Suspense>
           </main>
 
           {/* 4. FOOTER WITH COMPLETE PAGE DIRECTORY */}
@@ -336,17 +343,23 @@ function MainAppContent() {
       )}
 
       {/* 5. GLOBAL CUSTOM QUOTE & UPLOAD MODAL */}
-      <QuoteModal
-        isOpen={isQuoteModalOpen}
-        onClose={closeQuoteModal}
-        initialService={modalService}
-        initialTier={modalTier}
-        initialItem={modalItem}
-      />
+      {isQuoteModalOpen && (
+        <Suspense fallback={null}>
+          <QuoteModal
+            isOpen={isQuoteModalOpen}
+            onClose={closeQuoteModal}
+            initialService={modalService}
+            initialTier={modalTier}
+            initialItem={modalItem}
+          />
+        </Suspense>
+      )}
 
       {/* 6. REAL-TIME AI & LIVE VISITOR CHATBOT */}
       {settings.chatbot?.enabled && (
-        <AIChatbot onOpenQuoteModal={openQuoteModal} onNavigate={navigateTo} />
+        <Suspense fallback={null}>
+          <AIChatbot onOpenQuoteModal={openQuoteModal} onNavigate={navigateTo} />
+        </Suspense>
       )}
     </div>
   );

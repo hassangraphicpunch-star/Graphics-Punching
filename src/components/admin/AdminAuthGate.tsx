@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useWebsiteSettings } from '../../context/AdminSettingsContext';
 import { setAdminSessionToken } from '../../utils/security';
-import brandLogo from '../../assets/images/logo.png';
+import brandLogo from '../../assets/images/logo.webp';
 
 interface AdminAuthGateProps {
   onSuccess?: () => void;
@@ -204,6 +204,9 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ onSuccess }) => {
             <img
               src={brandLogo || '/logo.png'}
               alt="Graphics Punching Logo"
+              width={80}
+              height={80}
+              decoding="async"
               className="w-full h-full object-contain rounded-full"
               onError={(e) => {
                 const target = e.currentTarget;

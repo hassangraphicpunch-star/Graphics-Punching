@@ -117,10 +117,18 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [hasActiveConversation, setHasActiveConversation] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && localStorage.getItem('gp_chat_has_messages') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
-  // Real-time SSE listener for live replies sent by the Administrator from the Portal
+  // Real-time SSE listener only when visitor has opened chat or has an active persisted conversation
   useEffect(() => {
     if (!chatbotConfig || chatbotConfig.enabled === false) return;
+    if (!isOpen && !hasActiveConversation) return;
     let eventSource: EventSource | null = null;
     let reconnectTimeout: any = null;
     let isMounted = true;
@@ -222,10 +230,11 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
       if (eventSource) eventSource.close();
       clearTimeout(reconnectTimeout);
     };
-  }, [conversationId, visitorId, chatbotConfig?.enabled]);
+  }, [conversationId, visitorId, chatbotConfig?.enabled, isOpen, hasActiveConversation]);
 
-  // Restore conversation history from server on mount
+  // Restore conversation history only when visitor has an active persisted conversation
   useEffect(() => {
+    if (!hasActiveConversation) return;
     let isMounted = true;
     const fetchExistingConversation = async () => {
       try {
@@ -244,6 +253,9 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
             Array.isArray(data.conversation.messages) &&
             data.conversation.messages.length > 0
           ) {
+            try {
+              localStorage.setItem('gp_chat_has_messages', 'true');
+            } catch {}
             const mapped: ChatMessage[] = data.conversation.messages.map((m: any) => ({
               id: m.id,
               role: m.role === 'admin' ? 'assistant' : m.role,
@@ -266,12 +278,13 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     return () => {
       isMounted = false;
     };
-  }, [conversationId, visitorId]);
+  }, [conversationId, visitorId, hasActiveConversation, isOpen]);
 
-  // Reliable background poll every 4s while chat is open to ensure no admin reply is missed
+  // Reliable background poll every 10s while chat is open, active, and tab is visible
   useEffect(() => {
-    if (!isOpen) return;
-    const pollInterval = setInterval(async () => {
+    if (!isOpen || !hasActiveConversation) return;
+    const poll = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const res = await fetch(
           `/api/chatbot/conversation?conversationId=${encodeURIComponent(
@@ -308,10 +321,11 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
           }
         }
       } catch {}
-    }, 4000);
+    };
 
+    const pollInterval = setInterval(poll, 10000);
     return () => clearInterval(pollInterval);
-  }, [isOpen, conversationId, visitorId]);
+  }, [isOpen, hasActiveConversation, conversationId, visitorId]);
 
   const showTimedToast = (text: string) => {
     setNotificationToast({ show: true, text });
@@ -373,6 +387,10 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
 
     const newMessages = [...messages, userMessage];
     setMessages(newMessages);
+    setHasActiveConversation(true);
+    try {
+      localStorage.setItem('gp_chat_has_messages', 'true');
+    } catch {}
     setInputMessage('');
     setIsLoading(true);
 
@@ -697,6 +715,10 @@ export const AIChatbot: React.FC<AIChatbotProps> = ({ onOpenQuoteModal, onNaviga
     const newConvId = `conv-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
     persistConversationId(newConvId);
     setConversationId(newConvId);
+    setHasActiveConversation(false);
+    try {
+      localStorage.removeItem('gp_chat_has_messages');
+    } catch {}
     setHasUnread(false);
     setMessages([
       {

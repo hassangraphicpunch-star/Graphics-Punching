@@ -1,7 +1,7 @@
 import React from 'react';
 import { CheckCircle2, ShieldCheck, Sparkles, Zap, Award, Factory, ArrowRight, Cpu, Layers, Palette, Clock, Facebook, ExternalLink } from 'lucide-react';
 import { useWebsiteSettings } from '../context/AdminSettingsContext';
-import brandLogo from '../assets/images/logo.png';
+import brandLogo from '../assets/images/logo.webp';
 
 interface AboutSectionProps {
   onOpenQuoteModal: () => void;
@@ -24,6 +24,10 @@ export const AboutSection: React.FC<AboutSectionProps> = ({ onOpenQuoteModal }) 
                     <img 
                       src={brandLogo || '/logo.png'} 
                       alt="Graphics Punching Logo" 
+                      width={48}
+                      height={48}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-contain rounded-full" 
                       onError={(e) => {
                         const target = e.currentTarget;
