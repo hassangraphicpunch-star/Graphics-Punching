@@ -39,7 +39,7 @@ app.use((req, res, next) => {
 // ============================================================
 
 function isServerlessRuntime(): boolean {
-  return Boolean(process.env.VERCEL || process.env.NETLIFY);
+  return Boolean(process.env.VERCEL);
 }
 
 function getConfiguredAllowedOrigins(): string[] {
@@ -50,9 +50,6 @@ function getConfiguredAllowedOrigins(): string[] {
   const envOrigins = [
     process.env.APP_URL,
     process.env.VITE_SITE_URL,
-    process.env.URL,
-    process.env.DEPLOY_PRIME_URL,
-    process.env.DEPLOY_URL,
     process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
     process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : undefined,
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
