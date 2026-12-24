@@ -38,6 +38,10 @@ app.use((req, res, next) => {
 // CORS & ORIGIN VALIDATION (PRODUCTION-HARDENED)
 // ============================================================
 
+function isServerlessRuntime(): boolean {
+  return Boolean(process.env.VERCEL || process.env.NETLIFY);
+}
+
 function getConfiguredAllowedOrigins(): string[] {
   const defaults = [
     'https://www.graphicspunching.com',
@@ -46,6 +50,9 @@ function getConfiguredAllowedOrigins(): string[] {
   const envOrigins = [
     process.env.APP_URL,
     process.env.VITE_SITE_URL,
+    process.env.URL,
+    process.env.DEPLOY_PRIME_URL,
+    process.env.DEPLOY_URL,
     process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
     process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : undefined,
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
@@ -141,7 +148,7 @@ export function isSupabaseConfigured(): boolean {
 }
 
 function isProductionDeployment(): boolean {
-  return process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  return process.env.NODE_ENV === 'production' || isServerlessRuntime();
 }
 
 export class DatabaseUnavailableError extends Error {
@@ -915,10 +922,14 @@ function runBackgroundTask(task: Promise<void>): void {
   }
 }
 
-export async function flushBackgroundTasksForTests(): Promise<void> {
+export async function flushBackgroundTasks(): Promise<void> {
   while (pendingBackgroundTasks.size > 0) {
     await Promise.allSettled(Array.from(pendingBackgroundTasks));
   }
+}
+
+export async function flushBackgroundTasksForTests(): Promise<void> {
+  return flushBackgroundTasks();
 }
 
 function getDefaultEmailFrom(): string {
@@ -1796,7 +1807,7 @@ const handleSseStream = async (req: express.Request, res: express.Response) => {
     const connectPacket = {
       type: 'connected',
       role,
-      mode: process.env.VERCEL ? 'serverless' : 'persistent',
+      mode: isServerlessRuntime() ? 'serverless' : 'persistent',
       conversationId,
       publishedAt: published?.published_at || published?.publishedAt || null,
       version: published?.version || 1,
@@ -2268,8 +2279,8 @@ app.get('/api/health', async (req, res) => {
       storageMode: isSupabaseConfigured() && !testStorageOverrides.forceLocalInMemory
         ? 'supabase_postgres'
         : 'local_dev_disk',
-      serverless: Boolean(process.env.VERCEL),
-      realtimeMode: process.env.VERCEL ? 'hybrid_polling' : 'sse',
+      serverless: isServerlessRuntime(),
+      realtimeMode: isServerlessRuntime() ? 'hybrid_polling' : 'sse',
       lastPublishedAt: published?.published_at || published?.publishedAt || null,
       version: published?.version || 1,
       activeLiveClients: sseClientConnections.size,
@@ -2319,7 +2330,7 @@ app.get('/api/site/data', async (req, res) => {
     const payload = {
       success: true,
       hasCustomData: true,
-      realtimeMode: process.env.VERCEL ? 'hybrid_polling' : 'sse',
+      realtimeMode: isServerlessRuntime() ? 'hybrid_polling' : 'sse',
       publishedAt: data.publishedAt,
       version: data.version,
       data,
@@ -4414,7 +4425,7 @@ app.all('/api/*', (req, res) => {
 
 // Setup Vite middleware for development or serve dist in production
 async function setupServer() {
-  if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
+  if (process.env.NODE_ENV !== 'production' && !isServerlessRuntime()) {
     const viteModuleName = ['vi', 'te'].join('');
     const { createServer: createViteServer } = await import(/* @vite-ignore */ viteModuleName);
     const vite = await createViteServer({
@@ -4443,6 +4454,6 @@ async function setupServer() {
 
 export default app;
 
-if (!process.env.VERCEL && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+if (!isServerlessRuntime() && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
   setupServer();
 }
