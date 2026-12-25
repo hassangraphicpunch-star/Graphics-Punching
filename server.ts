@@ -39,7 +39,7 @@ app.use((req, res, next) => {
 // ============================================================
 
 function isServerlessRuntime(): boolean {
-  return Boolean(process.env.VERCEL);
+  return Boolean(process.env.NETLIFY);
 }
 
 function getConfiguredAllowedOrigins(): string[] {
@@ -50,8 +50,9 @@ function getConfiguredAllowedOrigins(): string[] {
   const envOrigins = [
     process.env.APP_URL,
     process.env.VITE_SITE_URL,
-    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
-    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : undefined,
+    process.env.URL,
+    process.env.DEPLOY_PRIME_URL,
+    process.env.DEPLOY_URL,
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
   ]
     .map((v) => (v || '').trim().replace(/\/+$/, ''))
@@ -75,10 +76,10 @@ function isAllowedOrigin(origin?: string | null): boolean {
   if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
     return true;
   }
-  // Cloud preview environments (AI Studio / Cloud Run / project Vercel previews)
+  // Cloud preview environments (AI Studio / Cloud Run / project Netlify previews)
   if (
     /^https:\/\/[a-z0-9.-]+\.(run\.app|aistudio\.google\.com|usercontent\.goog)$/i.test(normalized) ||
-    /^https:\/\/graphics-punching[a-z0-9-]*\.vercel\.app$/i.test(normalized)
+    /^https:\/\/graphics-punching[a-z0-9-]*\.netlify\.app$/i.test(normalized)
   ) {
     return true;
   }
@@ -908,15 +909,6 @@ function runBackgroundTask(task: Promise<void>): void {
       pendingBackgroundTasks.delete(tracked);
     });
   pendingBackgroundTasks.add(tracked);
-
-  try {
-    const reqCtx = (globalThis as any)[Symbol.for('@vercel/request-context')]?.get?.();
-    if (typeof reqCtx?.waitUntil === 'function') {
-      reqCtx.waitUntil(tracked);
-    }
-  } catch {
-    // Ignore when Vercel request context symbol is absent
-  }
 }
 
 export async function flushBackgroundTasks(): Promise<void> {

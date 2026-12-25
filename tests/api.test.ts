@@ -29,7 +29,7 @@ describe('Graphics Punching Security, Persistence, Chatbot, AI & Email API', () 
     delete process.env.ADMIN_PASSWORD;
     delete process.env.SUPABASE_URL;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-    delete process.env.VERCEL;
+    delete process.env.NETLIFY;
     process.env.NODE_ENV = 'test';
     process.env.SESSION_SECRET = 'test-session-secret-graphics-punching-2026';
 
@@ -228,7 +228,7 @@ describe('Graphics Punching Security, Persistence, Chatbot, AI & Email API', () 
   describe('4. Database Failure Propagation (No Silent Memory Fallback)', () => {
     it('returns HTTP 503 when Supabase is required in production without credentials', async () => {
       configureStorageForTests({ forceLocalInMemory: false });
-      process.env.VERCEL = '1';
+      process.env.NETLIFY = 'true';
 
       const healthRes = await request(app).get('/api/health');
       expect(healthRes.status).toBe(503);
